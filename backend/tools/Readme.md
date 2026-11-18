@@ -4,7 +4,15 @@
 本目录包含命令行工具、研究脚本及辅助文档。以下说明根据当前代码整理；
 功能相近不代表可以直接删除或合并。
 
+研究模型已归入 `backend\research_backtest`；实验20与21模拟盘入口在
+`backend\paper_trading`，`backend\live_trading` 暂为预留。本目录继续提供共享CLI，
+不放置QMT策略入口。实验配置现为项目根目录的 `实验数据\qmt_experiments.json`，
+图表与编号运行结果也保存在 `实验数据`；冻结基线在独立的 `备份` 目录。
+
 ## 按用途导航
+
+- **QMT 外部编辑入口**：[qmt_workspace.py](qmt_workspace.py) 仅生成加载入口，不运行策略；
+  首次使用见[接入说明](../execution/qmt_bridge/README.md)。
 
 - **训练与搜索**：[run_fractional_research.py](run_fractional_research.py)、
   [tune_fractional_lstm.py](tune_fractional_lstm.py)。

@@ -9,7 +9,7 @@ from pathlib import Path
 from market_data.portfolio_history import (
     PortfolioHistoryError, load_portfolio_history, portfolio_price_contract,
 )
-from research.fractional_tuning import atomic_json
+from research_backtest.fractional_tuning import atomic_json
 
 
 def main():

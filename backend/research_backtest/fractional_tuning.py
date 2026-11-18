@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 
 from market_data.price_basis import PRICE_COLUMNS, frame_digest, research_price_contract
-from research.database_fractional import load_fractional_database
-from research.fractional_forecast import DifferencingError, ForecastConfig, estimate_order
-from research.fractional_lstm import (
+from research_backtest.database_fractional import load_fractional_database
+from research_backtest.fractional_forecast import DifferencingError, ForecastConfig, estimate_order
+from research_backtest.fractional_lstm import (
     EarlyStopping, LSTMTrial, atomic_replace, build_network, evaluate_return_predictions, fit_trial,
     load_training_checkpoint, prepare_sequences, reconstructed_returns, return_context,
     save_training_checkpoint, training_device,

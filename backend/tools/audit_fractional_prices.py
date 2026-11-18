@@ -14,7 +14,7 @@ from config.runtime import STOCKS_DATABASE_PATH
 from market_data.price_basis import (
     ACTION_COLUMNS, PRICE_COLUMNS, adjusted_ohlc, frame_digest, research_price_contract,
 )
-from research.fractional_results import chinese_result
+from research_backtest.fractional_results import chinese_result
 
 
 def audit(source: Path, database: Path) -> dict:

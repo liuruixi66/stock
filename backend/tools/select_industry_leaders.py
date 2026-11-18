@@ -11,8 +11,8 @@ from config.runtime import STOCKS_DATABASE_PATH
 from market_data.industry_universe import (
     exclude_universe_instruments, select_industry_leaders, verify_industry_universe,
 )
-from research.experiment_runs import tracked_run
-from research.fractional_tuning import atomic_json
+from research_backtest.experiment_runs import tracked_run
+from research_backtest.fractional_tuning import atomic_json
 
 
 def main():

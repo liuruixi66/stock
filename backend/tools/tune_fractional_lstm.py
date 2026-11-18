@@ -6,8 +6,8 @@ import logging
 from pathlib import Path
 
 from config.runtime import STOCKS_DATABASE_PATH
-from research.fractional_tuning import SearchSettings, run_search
-from research.experiment_runs import tracked_run
+from research_backtest.fractional_tuning import SearchSettings, run_search
+from research_backtest.experiment_runs import tracked_run
 
 
 def main():

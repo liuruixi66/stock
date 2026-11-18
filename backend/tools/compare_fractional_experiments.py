@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from research.fractional_results import chinese_result
+from research_backtest.fractional_results import chinese_result
 
 
 def compare(paths: list[Path]) -> dict:

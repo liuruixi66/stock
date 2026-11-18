@@ -17,15 +17,15 @@ import sys
 from time import strftime
 
 from config.runtime import STOCKS_DATABASE_PATH
-from research.database_fractional import load_fractional_database
-from research.fractional_forecast import (
+from research_backtest.database_fractional import load_fractional_database
+from research_backtest.fractional_forecast import (
     DifferencingError, ForecastConfig, simulate_long_only,
 )
-from research.fractional_lstm import (
+from research_backtest.fractional_lstm import (
     LSTMTrial, evaluate_return_predictions, train_stock,
 )
-from research.fractional_results import chinese_result
-from research.experiment_runs import tracked_run
+from research_backtest.fractional_results import chinese_result
+from research_backtest.experiment_runs import tracked_run
 from market_data.price_basis import research_price_contract
 
 
@@ -313,7 +313,7 @@ def run(args) -> dict:
     args.search_signature = None
     selection_metric = 'return_mae' if tuned else 'scaled_mse'
     if tuned:
-        from research.fractional_tuning import SearchSettings, run_search
+        from research_backtest.fractional_tuning import SearchSettings, run_search
 
         if args.train_start > date(2006, 10, 16):
             raise DifferencingError(

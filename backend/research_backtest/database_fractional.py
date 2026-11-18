@@ -11,7 +11,7 @@ from time import monotonic
 
 import pandas as pd
 
-from research.fractional_forecast import (
+from research_backtest.fractional_forecast import (
     DatabaseRandomUniverse, DifferencingError, ForecastConfig, validate_prices,
 )
 from market_data.price_basis import (

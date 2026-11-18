@@ -2,12 +2,12 @@ import ast
 from pathlib import Path
 import unittest
 
-from strategies.qmt_fractional_probe import diagnostic_weights, run_probe
+from research_backtest.qmt.qmt_fractional_probe import diagnostic_weights, run_probe
 
 
 class QmtFractionalProbeTests(unittest.TestCase):
     def test_weights_match_research(self):
-        from research.fractional_forecast import fractional_weights
+        from research_backtest.fractional_forecast import fractional_weights
 
         for order in (0.0, 0.25, 0.5, 0.75, 1.0):
             self.assertEqual(diagnostic_weights(order), fractional_weights(order).tolist())

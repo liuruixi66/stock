@@ -146,5 +146,5 @@ def main():
 
 
 if __name__ == '__main__':
-    from research.screening import get_mysql_df
+    from research_backtest.screening import get_mysql_df
     main()

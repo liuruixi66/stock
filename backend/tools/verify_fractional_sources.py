@@ -19,7 +19,7 @@ import time
 import requests
 
 from config.runtime import STOCKS_DATABASE_PATH
-from research.fractional_results import chinese_result
+from research_backtest.fractional_results import chinese_result
 
 
 TENCENT_URL = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'

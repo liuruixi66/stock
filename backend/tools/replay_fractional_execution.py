@@ -22,11 +22,11 @@ import numpy as np
 import pandas as pd
 
 from config.runtime import STOCKS_DATABASE_PATH
-from research.fractional_execution import simulate_cash_shares
-from research.fractional_forecast import (
+from research_backtest.fractional_execution import simulate_cash_shares
+from research_backtest.fractional_forecast import (
     DatabaseRandomUniverse, DifferencingError, simulate_long_only, validate_prices,
 )
-from research.fractional_results import chinese_result
+from research_backtest.fractional_results import chinese_result
 from market_data.price_basis import (
     ACTION_COLUMNS, ADJUSTED_BASIS, PRICE_COLUMNS, VENDOR_OHLC_BASIS,
     adjusted_ohlc, frame_digest, research_price_contract,

@@ -12,7 +12,7 @@ from tools.plot_qmt_experiments import (
 class QmtPlotTests(unittest.TestCase):
     def test_existing_exports_and_missing_report_metrics(self):
         root = Path(__file__).resolve().parents[2]
-        experiments, output = load_experiments(root / 'qmt_experiments.json')
+        experiments, output = load_experiments(root / '实验数据' / 'qmt_experiments.json')
         self.assertEqual([len(e['rows']) for e in experiments], [260, 461, 473, 584])
         self.assertAlmostEqual(experiments[0]['fees'], 7285.117, places=3)
         self.assertAlmostEqual(experiments[1]['fees'], 18237.144, places=3)
@@ -37,7 +37,7 @@ class QmtPlotTests(unittest.TestCase):
 
     def test_png_render(self):
         root = Path(__file__).resolve().parents[2]
-        experiments, _ = load_experiments(root / 'qmt_experiments.json')
+        experiments, _ = load_experiments(root / '实验数据' / 'qmt_experiments.json')
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'comparison.png'
             render(experiments, output)
@@ -66,7 +66,7 @@ class QmtPlotTests(unittest.TestCase):
 
     def test_yearly_totals_reconcile_with_each_export(self):
         root = Path(__file__).resolve().parents[2]
-        experiments, _ = load_experiments(root / 'qmt_experiments.json')
+        experiments, _ = load_experiments(root / '实验数据' / 'qmt_experiments.json')
         for experiment in experiments:
             totals = yearly_operation_profit(experiment['rows'])
             self.assertEqual(list(totals), sorted(totals))

@@ -8,7 +8,7 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 
-from research.fractional_forecast import (
+from research_backtest.fractional_forecast import (
     DatabaseRandomUniverse, DifferencingError, long_only_signal, validate_prices,
 )
 from market_data.price_basis import ADJUSTED_BASIS, VENDOR_OHLC_BASIS

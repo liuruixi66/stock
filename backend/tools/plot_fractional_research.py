@@ -12,7 +12,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
-from research.fractional_results import chinese_result
+from research_backtest.fractional_results import chinese_result
 
 
 METHODS = ('分数差分LSTM', '普通收益率LSTM')

@@ -1,10 +1,10 @@
 # coding:utf-8
-"""Backtest-only fractional-difference ETF strategy for QMT's Python editor.
+"""Fractional-difference ETF research strategy for QMT's Python editor.
 
 The strategy uses QMT's ContextInfo and order_shares APIs. It does not connect
-to miniQMT and refuses to run outside QMT backtest mode.
+to miniQMT. Non-backtest runs require the configured simulation client/account.
 
-V2 evaluates risks daily, ordinary targets every five trading bars. Equity
+The strategy evaluates risks daily and ordinary targets at REBALANCE_INTERVAL. Equity
 stress blocks equity ETFs, not independently screened defensive assets.
 Portfolio drawdown instead suspends all assets. Global peak is never reset;
 the separate episode reference resets only after a completed risk cooldown.
@@ -30,15 +30,15 @@ Set LSTM_DUAL_GPU=False for one GPU; missing requested hardware is an error.
 It exits after 120 idle seconds or when its parent closes. Keep this source
 file on disk at LSTM_WORKER_SCRIPT when pasting it into QMT. The worker reads
 no accounts and submits no orders. Training is still causal at each rebalance;
-runtime acceleration does not make this backtest-only script live-trade ready.
-Execution opens are read from timestamped unadjusted daily bars for exactly
+runtime acceleration does not establish live-trading readiness.
+Execution opens are read from timestamped panel-basis daily bars for exactly
 the simulated date, with no suspension filling or live subscriptions. Signal
-history remains unchanged. Run QMT on a daily main chart without adjustment;
-otherwise the simulator may match against a different price basis.
+history uses the same explicit adjustment. Run QMT on a daily main chart
+with either no adjustment (control) or equal-ratio forward adjustment (research).
 Missing held bars trigger a read-only 20-bar diagnostic from the same broker
 API, ending on the simulated date. Diagnostic prices never become orders.
 Verified full-day suspensions retain shares and reserve exposure using the
-last completed raw close, solely for sizing (not fills or account valuation).
+last completed same-basis close, solely for sizing (not fills or account valuation).
 Unknown missing held bars still stop orders. Suspended shares cannot be sold
 even during portfolio risk-off; the exposure limit is not a liquidation guarantee.
 
@@ -51,6 +51,48 @@ Signals, risk thresholds, fees and model settings are unchanged for comparison.
 Risk-recovery experiment: shorten only the equity-stress cooldown to five
 trading bars. Portfolio drawdown keeps its 20-bar cooldown, and equity entries
 still require benchmark recovery with no active stress.
+
+Broker-data audit: restore experiment 11's five-bar equal-allocation baseline,
+with money ETF rotation enabled and cash sweep disabled. BROKER_DATA_AUDIT_V1
+queries get_net_value, get_back_test_index and dated get_divid_factors for the
+money ETF and held assets. Responses are logged verbatim without assuming
+schemas, units, availability time or dividend credit. Unsupported methods are
+explicitly marked; API errors stop the run rather than fabricate data. These
+responses never enter signals, orders or account balance calculations.
+The 20% drawdown acceptance ceiling is not a guaranteed loss limit; retain
+the original 6% portfolio risk trigger and all other risk/model settings.
+ACCOUNT_AUDIT_V1 logs pre-order account NAV/available funds and execution-basis sizing
+values each backtest day, including non-rebalance days. These sizing values
+are not broker close valuations; available funds are not total account cash.
+Logs cannot prove dividends were credited: reconcile broker dividend/cash
+statements and daily NAV before enabling cash sweep again. No synthetic
+dividend income or adjustment to broker-reported NAV is applied.
+
+Adjusted-price research: RUN_MODE defaults to backtest. Select 'front_ratio'
+in the QMT panel for the adjusted experiment, or 'none' for the raw control.
+History, explicit execution opens, panel valuation and frozen-position sizing
+must share that basis. Never add cash dividends to the adjusted simulation.
+This is not a real-share/cash ledger. Vendor forward adjustment can depend on
+later corporate actions: historical returns may be scale invariant, but lot
+rounding and minimum fees are not. Treat results as research only, not proof
+of an executable point-in-time return. Do not copy this into simulation.
+
+Experiment 17: STRATEGY_MODE='fixed_baseline' holds CSI 300, Treasury bonds
+and gold at 20% each, with 40% uninvested cash. Keep five-bar rebalancing,
+execution safeguards, costs and price basis unchanged. Forecast gates and
+market/portfolio exits are disabled in this backtest-only control. The original
+experiment 16 remains available as STRATEGY_MODE='rotation'.
+Experiment 18 enables only FIXED_BASELINE_MARKET_FILTER: daily equity exits,
+the original five-bar cooldown and 120-day recovery gate. Defensive weights
+remain unchanged; the blocked equity allocation stays in cash. No portfolio stop.
+Experiment 19: EQUITY_MOMENTUM_ENABLED replaces only the 20% equity sleeve
+with the top two of four equity ETFs by completed 60-day returns, 10% each.
+Relative ranking includes negative returns; no forecast or market gate.
+Experiment 20: disable momentum and replace experiment 17's 20% gold
+allocation with 20% SSE dividend ETF. Equity totals 40%; Treasury 20% and
+cash 40% are unchanged. No market filtering or portfolio stop.
+Experiment 21 parks idle funds in 511880 with a 2% cash target, leaving
+experiment 20's stock/bond targets unchanged. Fees remain charged.
 """
 
 from math import isfinite, sqrt
@@ -74,6 +116,18 @@ DEFENSIVE_ETFS = (
 )
 ETF_UNIVERSE = EQUITY_ETFS + DEFENSIVE_ETFS
 
+STRATEGY_MODE = 'fixed_baseline'
+FIXED_CASH_SWEEP_ENABLED = True
+FIXED_BASELINE_MARKET_FILTER = False
+EQUITY_MOMENTUM_ENABLED = False
+EQUITY_MOMENTUM_POOL = ('510300.SH', '510500.SH', '159915.SZ', '510880.SH')
+EQUITY_MOMENTUM_WINDOW = 60
+FIXED_BASELINE_WEIGHTS = {
+    '510300.SH': 0.20,
+    '511010.SH': 0.20,
+    '510880.SH': 0.20,
+}
+
 HISTORY_COUNT = 122
 REBALANCE_INTERVAL = 5
 MAX_HOLDINGS = 3
@@ -86,9 +140,26 @@ STRESS_FIVE_DAY_RETURN = -0.08
 STRESS_ANNUAL_VOLATILITY = 0.40
 RISK_OFF_COOLDOWN = 20
 EQUITY_RISK_OFF_COOLDOWN = 5
+EQUITY_RECOVERY_TREND_WINDOW = 120
+MONEY_ETF_ROTATION_ENABLED = True
+EQUITY_ALLOCATION_MULTIPLIER = 1.0
+CASH_SWEEP_ENABLED = False
+CASH_SWEEP_SYMBOL = '511880.SH'
+CASH_SWEEP_BUFFER = 0.02
 LOT_SIZE = 100
 CASH_RESERVE_RATE = 0.005
 BACKTEST_ACCOUNT = 'testS'
+# 'backtest' refuses every non-backtest run; 'simulation' allows paper trading
+# only inside SIM_CLIENT_ROOT with SIM_ACCOUNT_ID filled in. Never use a live client.
+RUN_MODE = 'backtest'
+SIM_ACCOUNT_ID = '109139005243'
+SIM_CLIENT_ROOT = 'E:\\\u4e2d\u6cf0qmt\u4fe1\u521b\u6a21\u62df\u4ea4\u6613\u7aef'
+SIM_TRADE_START = '093500'
+SIM_TRADE_END = '145500'
+SIM_PRICE_BUFFER = 0.003
+SIM_RETRY_SECONDS = 30
+SIM_STRATEGY_NAME = 'qmt_etf_rotation'
+OPEN_ORDER_STATUSES = frozenset((48, 49, 50, 51, 52, 55))
 DIFFERENCE_ORDER = 0.5
 DIFFERENCE_THRESHOLD = 0.001
 PREDICTION_LAGS = 5
@@ -115,7 +186,7 @@ LSTM_WORKER_PYTHON = (
     '\\bin.x64\\python312\\python.exe'
 )
 LSTM_WORKER_SCRIPT = (
-    'E:\\\u91cf\u5316\\stock\\backend\\strategies\\qmt_etf_rotation.py'
+    'E:\\\u91cf\u5316\\stock\\backend\\research_backtest\\qmt\\qmt_etf_rotation.py'
 )
 LSTM_WORKER_TIMEOUT = 180
 LSTM_PERSISTENT_WORKER = True
@@ -595,6 +666,9 @@ def analyze_benchmark(closes):
     signal_close = prices[-2]
     prior_close = prices[-3]
     trend_average = sum(prices[-121:-1]) / 120
+    recovery_trend_average = sum(
+        prices[-(EQUITY_RECOVERY_TREND_WINDOW + 1):-1]
+    ) / EQUITY_RECOVERY_TREND_WINDOW
     momentum_20 = signal_close / prices[-22] - 1
     daily_return = signal_close / prior_close - 1
     five_day_return = signal_close / prices[-7] - 1
@@ -616,7 +690,9 @@ def analyze_benchmark(closes):
     return {
         'stress': bool(reasons),
         'reason': ','.join(reasons),
-        'recovered': signal_close > trend_average and momentum_20 > 0,
+        'recovered': signal_close > recovery_trend_average and momentum_20 > 0,
+        'momentum_20': momentum_20,
+        'recovery_trend_average': recovery_trend_average,
         'daily_return': daily_return,
         'five_day_return': five_day_return,
         'annual_volatility': annual_volatility,
@@ -647,6 +723,9 @@ def build_targets(histories, held=(), equity_blocked=False, balance=None):
             print('LSTM batch:', len(eligible), 'ETFs; elapsed seconds:',
                   round(perf_counter() - started, 3))
     for symbol in ETF_UNIVERSE:
+        if symbol == CASH_SWEEP_SYMBOL and not MONEY_ETF_ROTATION_ENABLED:
+            rejected[symbol] = 'money_etf_rotation_disabled'
+            continue
         if equity_blocked and symbol in EQUITY_ETFS:
             rejected[symbol] = 'equity_risk_off'
             continue
@@ -671,9 +750,22 @@ def build_targets(histories, held=(), equity_blocked=False, balance=None):
     weights = {symbol: 0.0 for symbol in ETF_UNIVERSE}
     if selected:
         exposure = min(MAX_TOTAL_EXPOSURE, MAX_SINGLE_WEIGHT * len(selected))
-        weight = exposure / len(selected)
-        for symbol in selected:
-            weights[symbol] = weight
+        coefficients = {symbol: EQUITY_ALLOCATION_MULTIPLIER
+                        if symbol in EQUITY_ETFS else 1.0 for symbol in selected}
+        remaining = list(selected)
+        while remaining:
+            coefficient_sum = sum(coefficients[symbol] for symbol in remaining)
+            capped = [symbol for symbol in remaining
+                      if exposure * coefficients[symbol] / coefficient_sum
+                      > MAX_SINGLE_WEIGHT]
+            if not capped:
+                for symbol in remaining:
+                    weights[symbol] = exposure * coefficients[symbol] / coefficient_sum
+                break
+            for symbol in capped:
+                weights[symbol] = MAX_SINGLE_WEIGHT
+                exposure -= MAX_SINGLE_WEIGHT
+                remaining.remove(symbol)
     return {
         'selected': selected,
         'weights': weights,
@@ -683,16 +775,82 @@ def build_targets(histories, held=(), equity_blocked=False, balance=None):
     }
 
 
+def apply_cash_sweep(targets, enabled=None):
+    """Park idle cash in the money-market ETF; it is cash-equivalent, not risk exposure."""
+    if not (CASH_SWEEP_ENABLED if enabled is None else enabled) or CASH_SWEEP_SYMBOL not in targets['weights']:
+        return targets
+    weights = dict(targets['weights'])
+    sweep = round(max(0.0, 1 - CASH_SWEEP_BUFFER - sum(weights.values())), 12)
+    weights[CASH_SWEEP_SYMBOL] += sweep
+    # Money-market buys go last so they only use cash left after risk-asset buys.
+    selected = [symbol for symbol in targets['selected'] if symbol != CASH_SWEEP_SYMBOL]
+    if weights[CASH_SWEEP_SYMBOL] > 0:
+        selected.append(CASH_SWEEP_SYMBOL)
+    return {**targets, 'weights': weights, 'selected': selected,
+            'cash_weight': 1 - sum(weights.values()),
+            'sweep_weight': sweep, 'cash_sweep': True}
+
+
+def _running_in_simulation_client():
+    import os
+    import sys
+
+    root = os.path.normcase(os.path.abspath(SIM_CLIENT_ROOT))
+    candidates = [sys.executable, sys.prefix, os.getcwd()]
+    return any(path and os.path.normcase(os.path.abspath(path)).startswith(root)
+               for path in candidates)
+
+
+def _simulation_mode(ContextInfo):
+    return not bool(getattr(ContextInfo, 'do_back_test', False))
+
+
 def _require_backtest(ContextInfo):
-    if not bool(getattr(ContextInfo, 'do_back_test', False)):
-        raise RuntimeError('This strategy is backtest-only; live trading is disabled')
+    """Allow QMT backtests, or paper trading only inside the simulation client."""
+    if not _simulation_mode(ContextInfo):
+        _price_basis(ContextInfo)
+        return
+    if RUN_MODE != 'simulation':
+        raise RuntimeError('Live trading is disabled; set RUN_MODE to simulation '
+                           'only inside the paper-trading client')
+    if _price_basis(ContextInfo) != 'none':
+        raise RuntimeError('Adjusted research prices are backtest-only')
+    if not SIM_ACCOUNT_ID:
+        raise RuntimeError('SIM_ACCOUNT_ID is empty; fill in the paper-trading account ID')
+    if MODEL_TYPE != 'fractional':
+        raise RuntimeError('Simulation trading supports only MODEL_TYPE=fractional')
+    if not _running_in_simulation_client():
+        import os
+        import sys
+
+        raise RuntimeError('Refusing non-backtest run outside ' + SIM_CLIENT_ROOT
+                           + '; executable=' + str(sys.executable)
+                           + ' cwd=' + os.getcwd())
+
+
+def _price_basis(context):
+    basis = getattr(context, 'dividend_type', 'none')
+    if basis not in ('none', 'front_ratio'):
+        raise RuntimeError('Research chart adjustment must be none or front_ratio')
+    return basis
 
 
 def init(ContextInfo):
     _require_backtest(ContextInfo)
+    simulation = _simulation_mode(ContextInfo)
+    if STRATEGY_MODE not in ('rotation', 'fixed_baseline'):
+        raise ValueError('Unknown STRATEGY_MODE: ' + STRATEGY_MODE)
+    if STRATEGY_MODE == 'fixed_baseline' and simulation:
+        raise RuntimeError('Fixed baseline is backtest-only; no simulation orders allowed')
+    if STRATEGY_MODE == 'fixed_baseline' and EQUITY_MOMENTUM_ENABLED and FIXED_BASELINE_MARKET_FILTER:
+        raise ValueError('Experiment 19 cannot combine momentum and market filtering')
+    ContextInfo.run_mode = 'simulation' if simulation else 'backtest'
+    ContextInfo.sim_done_date = None
+    ContextInfo.sim_pending = None
+    ContextInfo.sim_last_attempt = 0.0
     close_lstm_worker()
     forecast_history_count()
-    if MODEL_TYPE == 'lstm':
+    if MODEL_TYPE == 'lstm' and STRATEGY_MODE == 'rotation':
         device = isolated_lstm_batch({})['device']
         print('LSTM device:', device, 'history:', LSTM_HISTORY_COUNT,
               'sequence:', LSTM_SEQUENCE_LENGTH, 'hidden:', LSTM_HIDDEN_SIZE,
@@ -702,28 +860,82 @@ def init(ContextInfo):
         print('LSTM persistent workers:', LSTM_PERSISTENT_WORKER,
               'dual GPU:', LSTM_DUAL_GPU)
     ContextInfo.set_universe(list(ETF_UNIVERSE))
-    ContextInfo.accountID = BACKTEST_ACCOUNT
+    ContextInfo.accountID = SIM_ACCOUNT_ID if simulation else BACKTEST_ACCOUNT
+    if simulation and hasattr(ContextInfo, 'set_account'):
+        ContextInfo.set_account(SIM_ACCOUNT_ID)
     ContextInfo.rotation_last_bar = -1
     ContextInfo.risk_off_until = -1
     ContextInfo.portfolio_off_until = -1
-    ContextInfo.peak_balance = float(ContextInfo.capital)
+    # Paper trading starts its drawdown reference from the real simulated account balance.
+    ContextInfo.peak_balance = None if simulation else float(ContextInfo.capital)
     ContextInfo.risk_reference_balance = ContextInfo.peak_balance
     ContextInfo.benchmark = '510300.SH'
-    print('QMT internal backtest only; miniQMT connection is not used.')
+    if STRATEGY_MODE == 'fixed_baseline':
+        fixed_baseline_targets()
+        print('FIXED_CASH_SWEEP_21:' if FIXED_CASH_SWEEP_ENABLED else
+              'EQUITY_MOMENTUM_19:' if EQUITY_MOMENTUM_ENABLED else
+              'FIXED_MARKET_FILTER_18:' if FIXED_BASELINE_MARKET_FILTER
+              else 'FIXED_NO_GOLD_20:' if '518880.SH' not in FIXED_BASELINE_WEIGHTS
+              else 'FIXED_BASELINE_17:', FIXED_BASELINE_WEIGHTS,
+              'cash:', 1 - sum(FIXED_BASELINE_WEIGHTS.values()),
+              'rebalance bars:', REBALANCE_INTERVAL,
+              'price basis:', _price_basis(ContextInfo))
+        print('BACKTEST ONLY: no forecast or portfolio stop.',
+              'Cash sweep:', FIXED_CASH_SWEEP_ENABLED, 'buffer:', CASH_SWEEP_BUFFER,
+              'Market filter:', FIXED_BASELINE_MARKET_FILTER,
+              'equity cooldown:', EQUITY_RISK_OFF_COOLDOWN,
+              'recovery MA:', EQUITY_RECOVERY_TREND_WINDOW)
+        if EQUITY_MOMENTUM_ENABLED:
+            print('Equity sleeve: top 2 at 10% each; pool:', EQUITY_MOMENTUM_POOL,
+                  'completed momentum bars:', EQUITY_MOMENTUM_WINDOW,
+                  'negative momentum remains eligible; no market filter.')
+        elif '518880.SH' not in FIXED_BASELINE_WEIGHTS:
+            print('NO GOLD CONTROL: equity target 40%, Treasury 20%.',
+                  'Higher equity risk; no hard drawdown limit.')
+        print('Keep dates 20190101-20261109 and panel fees unchanged:',
+              'commission 0.015%, slippage 0.05%, minimum 5 CNY, ETF stamp duty 0.')
+        print('Synthetic adjusted prices; no manual dividends; no guaranteed loss limit.')
+        return
+    if simulation:
+        print('SIMULATION_TRADING: paper account', SIM_ACCOUNT_ID,
+              'client', SIM_CLIENT_ROOT, 'window', SIM_TRADE_START, '-', SIM_TRADE_END,
+              'limit buffer', SIM_PRICE_BUFFER)
+        print('SIMULATION_TRADING: risk state resets when the strategy restarts.')
+    else:
+        print('QMT internal backtest only; miniQMT connection is not used.')
     print('QMT percentage fee panel: ETF buy/sell commission 0.015%, not 0.00015%.')
     print('Set ETF stamp duty to 0; confirm minimum commission and slippage with your broker.')
     print('Risk triggers: benchmark daily -5%, 5-day -8%, volatility 40%, portfolio drawdown 6%.')
     print('Risk cooldowns: equity stress:', EQUITY_RISK_OFF_COOLDOWN,
           'bars; portfolio drawdown:', RISK_OFF_COOLDOWN, 'bars.')
-    print('EXPERIMENT: 5-bar equity-stress cooldown; recovery confirmation unchanged.')
+    print('EXPERIMENT: 5-bar equity-stress cooldown; equity re-entry requires price above',
+          EQUITY_RECOVERY_TREND_WINDOW,
+          'day average and positive 20-day momentum.')
+    print('EXPERIMENT: cash sweep', CASH_SWEEP_ENABLED, 'into', CASH_SWEEP_SYMBOL,
+          'buffer:', CASH_SWEEP_BUFFER,
+          '(money ETF excluded from risk exposure cap only when sweep is enabled).')
+    if not CASH_SWEEP_ENABLED:
+        print('CASH_SWEEP_CONTROL: idle cash stays uninvested.')
+    print('BROKER_AUDIT_BASELINE_11: rebalance interval:', REBALANCE_INTERVAL,
+          '; forecast horizon:', FORECAST_HORIZON, '; equity allocation multiplier:',
+          EQUITY_ALLOCATION_MULTIPLIER, '; money ETF rotation enabled:',
+          MONEY_ETF_ROTATION_ENABLED,
+          '; match dates and fees to experiment 11; all other signal/risk settings unchanged.')
+    print('ACCOUNT_AUDIT_V1: pre-order daily account NAV and available funds;',
+          'execution-basis sizing values are not dividend attribution.')
+    print('BROKER_DATA_AUDIT_V1: raw NAV, backtest metrics and dividend responses;',
+          'diagnostics only; schemas/units/timing are unverified; no dividend credit inferred.')
     print('Risk triggers are not hard loss limits and cannot guarantee returns.')
     print('Signal model:', MODEL_TYPE, 'fractional features, 5-day return, purged validation.')
     if MODEL_TYPE == 'fractional':
         print('EXPERIMENT: 504-bar fractional Ridge control; match dates, ETF pool, fees, and risk settings to the LSTM run.')
-    print('Weekly rebalance; daily equity risk checks; bonds/cash use cost-gated 60-day trend.')
+    print('Rebalance every', REBALANCE_INTERVAL,
+          'trading bars; daily risk checks; bonds/cash use cost-gated 60-day trend.')
     print('Cost assumptions: commission 0.015%, slippage 0.05%, minimum commission 5 CNY.')
-    print('Execution: exact-date raw open; use a 1d unadjusted QMT main chart.')
-    print('PRICE_DIAGNOSTICS_V2: raw versus follow price check enabled.',
+    print('RESEARCH_PRICE_BASIS:', _price_basis(ContextInfo),
+          '; signals, execution and suspension sizing use the same basis.',
+          'Adjusted prices are synthetic; no manual dividends; not a cash-dividend ledger.')
+    print('PRICE_DIAGNOSTICS_V2: explicit basis versus panel price check enabled.',
           'Context dividend_type:', getattr(ContextInfo, 'dividend_type', 'unavailable'))
     print('ETF pool:', ETF_UNIVERSE, 'No leverage; maximum total exposure:', MAX_TOTAL_EXPOSURE)
 
@@ -757,7 +969,89 @@ def _positions(ContextInfo):
     return result
 
 
+def _log_broker_data(ContextInfo, date, positions):
+    """Inspect local QMT API responses without assuming schemas or changing signals."""
+    import json
+
+    queries = [
+        ('net_value', 'get_net_value', (int(ContextInfo.barpos),)),
+        ('backtest_metrics', 'get_back_test_index', ()),
+    ]
+    for symbol in sorted(set(positions) | {CASH_SWEEP_SYMBOL}):
+        queries.append(('dividend_factors:' + symbol, 'get_divid_factors', (symbol, date)))
+    for name, method_name, arguments in queries:
+        method = getattr(ContextInfo, method_name, None)
+        record = {'date': date, 'bar': int(ContextInfo.barpos),
+                  'query': name, 'arguments': arguments, 'diagnostic_only': True}
+        if not callable(method):
+            record['status'] = 'unsupported'
+        else:
+            result = method(*arguments)
+            record.update(status='returned', response_type=type(result).__name__,
+                          raw_response=repr(result))
+        print('BROKER_DATA_AUDIT_V1:', json.dumps(record, sort_keys=True))
+
+
+def _log_backtest_account(ContextInfo, positions, execution_prices, frozen_prices):
+    """Emit broker NAV separately from execution-basis exposure diagnostics."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    balance, available = _account_snapshot(ContextInfo)
+    prices = dict(frozen_prices)
+    prices.update(execution_prices)
+    missing = sorted(set(positions) - set(prices))
+    if missing:
+        raise RuntimeError('Account audit lacks held valuation prices: ' + ', '.join(missing))
+    values = {symbol: shares * prices[symbol] for symbol, shares in positions.items()}
+    date = datetime.fromtimestamp(
+        ContextInfo.get_bar_timetag(int(ContextInfo.barpos)) / 1000,
+        timezone(timedelta(hours=8))).strftime('%Y%m%d')
+    _log_broker_data(ContextInfo, date, positions)
+    record = {
+        'date': date,
+        'phase': 'pre_order',
+        'strategy_mode': STRATEGY_MODE,
+        'fixed_baseline_market_filter': (
+            FIXED_BASELINE_MARKET_FILTER if STRATEGY_MODE == 'fixed_baseline' else None),
+        'equity_momentum_enabled': (
+            EQUITY_MOMENTUM_ENABLED if STRATEGY_MODE == 'fixed_baseline' else None),
+        'fixed_baseline_weights': (
+            FIXED_BASELINE_WEIGHTS if STRATEGY_MODE == 'fixed_baseline' else None),
+        'bar': int(ContextInfo.barpos),
+        'cash_sweep_enabled': (FIXED_CASH_SWEEP_ENABLED if STRATEGY_MODE == 'fixed_baseline'
+                               else CASH_SWEEP_ENABLED),
+        'money_etf_rotation_enabled': MONEY_ETF_ROTATION_ENABLED,
+        'equity_allocation_multiplier': EQUITY_ALLOCATION_MULTIPLIER,
+        'rebalance_interval': REBALANCE_INTERVAL,
+        'forecast_horizon': FORECAST_HORIZON,
+        'account_balance': balance,
+        'unit_nav_from_initial_capital': balance / float(ContextInfo.capital),
+        'available_funds': available,
+        'available_funds_ratio': available / balance,
+        'held_shares': dict(positions),
+        'price_basis': _price_basis(ContextInfo),
+        'execution_basis_sizing_values': values,
+        'raw_open_sizing_values': values if _price_basis(ContextInfo) == 'none' else None,
+        'frozen_prior_close_symbols': sorted(frozen_prices),
+        'equity_sizing_weight': sum(
+            value for symbol, value in values.items() if symbol in EQUITY_ETFS) / balance,
+        'money_etf_sizing_weight': values.get(CASH_SWEEP_SYMBOL, 0.0) / balance,
+    }
+    print('ACCOUNT_AUDIT_V1:', json.dumps(record, sort_keys=True, allow_nan=False))
+    return record
+
+
 def _submit(ContextInfo, symbol, shares, price):
+    if getattr(ContextInfo, 'run_mode', 'backtest') == 'simulation':
+        buffer = SIM_PRICE_BUFFER if shares > 0 else -SIM_PRICE_BUFFER
+        limit_price = round(price * (1 + buffer), 3)
+        passorder(
+            23 if shares > 0 else 24, 1101, ContextInfo.accountID, symbol,
+            11, limit_price, abs(int(shares)), SIM_STRATEGY_NAME, 2, '', ContextInfo,
+        )
+        print('SIM_ORDER:', symbol, shares, 'limit:', limit_price)
+        return
     result = order_shares(
         symbol, shares, 'fix', price, ContextInfo, ContextInfo.accountID,
     )
@@ -765,8 +1059,25 @@ def _submit(ContextInfo, symbol, shares, price):
         raise RuntimeError('QMT rejected {} order for {} shares'.format(symbol, shares))
 
 
+def _sellable_positions(ContextInfo):
+    result = {}
+    for position in get_trade_detail_data(ContextInfo.accountID, 'STOCK', 'POSITION'):
+        symbol = position.m_strInstrumentID + '.' + position.m_strExchangeID
+        result[symbol] = int(getattr(position, 'm_nCanUseVolume', 0) or 0)
+    return result
+
+
+def _has_open_orders(ContextInfo):
+    for order in get_trade_detail_data(ContextInfo.accountID, 'STOCK', 'ORDER'):
+        symbol = order.m_strInstrumentID + '.' + order.m_strExchangeID
+        if symbol in ETF_UNIVERSE and int(order.m_nOrderStatus) in OPEN_ORDER_STATUSES:
+            return True
+    return False
+
+
 def _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
-                     frozen_prices=None):
+                     frozen_prices=None, sellable=None):
+    """Submit orders; return False when buys wait for unconfirmed reductions."""
     frozen_prices = frozen_prices or {}
     target_shares = {}
     for symbol in ETF_UNIVERSE:
@@ -791,6 +1102,11 @@ def _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
                   'retained_shares:', shares_to_sell,
                   'retained_value:', shares_to_sell * price)
             continue
+        if sellable is not None:
+            shares_to_sell = min(shares_to_sell, sellable.get(symbol, 0))
+            if shares_to_sell <= 0:
+                print('No sellable shares today (T+1 or pending):', symbol)
+                continue
         _submit(ContextInfo, symbol, -shares_to_sell, price)
 
     _, available_cash = _account_snapshot(ContextInfo)
@@ -802,14 +1118,16 @@ def _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
             continue
         if shares > target_shares.get(symbol, 0):
             print('Pending reductions; defer buys:', symbol)
-            return
+            return False
     positions = confirmed_positions
     valuation_prices = dict(frozen_prices)
     valuation_prices.update(execution_prices)
     if set(positions) - set(valuation_prices):
         raise RuntimeError('Confirmed position lacks exposure valuation; defer buys')
+    cash_equivalent = CASH_SWEEP_SYMBOL if targets.get('cash_sweep') else None
     exposure_room = max(0.0, balance * MAX_TOTAL_EXPOSURE - sum(
         shares * valuation_prices[symbol] for symbol, shares in positions.items()
+        if symbol != cash_equivalent
     ))
     for symbol in targets['selected']:
         price = execution_prices.get(symbol)
@@ -820,8 +1138,9 @@ def _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
         shares_to_buy = max(0, target - current)
         if shares_to_buy <= 0 or shares_to_buy * price < balance * MIN_TRADE_WEIGHT:
             continue
+        room = float('inf') if symbol == cash_equivalent else exposure_room
         affordable = int(
-            min(available_cash / (1 + CASH_RESERVE_RATE), exposure_room)
+            min(available_cash / (1 + CASH_RESERVE_RATE), room)
             / (price * LOT_SIZE)
         ) * LOT_SIZE
         shares_to_buy = min(shares_to_buy, affordable)
@@ -830,16 +1149,22 @@ def _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
             continue
         _submit(ContextInfo, symbol, shares_to_buy, price)
         available_cash -= shares_to_buy * price * (1 + CASH_RESERVE_RATE)
-        exposure_room -= shares_to_buy * price
+        if symbol != cash_equivalent:
+            exposure_room -= shares_to_buy * price
+    return True
 
 
 def handlebar(ContextInfo):
     _require_backtest(ContextInfo)
+    if _simulation_mode(ContextInfo):
+        _simulation_handlebar(ContextInfo)
+        return
     bar = int(ContextInfo.barpos)
     if bar < HISTORY_COUNT:
         return
 
-    close_data = ContextInfo.get_history_data(forecast_history_count(), '1d', 'close')
+    close_data = ContextInfo.get_history_data(
+        forecast_history_count(), '1d', 'close', dividend_type=_price_basis(ContextInfo))
     execution_prices = execution_open_prices(ContextInfo)
     histories = {}
     for symbol in ETF_UNIVERSE:
@@ -864,8 +1189,61 @@ def handlebar(ContextInfo):
         frozen_prices = suspension_valuation(positions, reports, date)
     if not histories:
         raise RuntimeError('No ETF history available; no orders submitted')
+    _log_backtest_account(ContextInfo, positions, execution_prices, frozen_prices)
+    _decide_and_execute(ContextInfo, bar, histories, benchmark, positions,
+                        execution_prices, frozen_prices)
 
+
+def _decide_and_execute(ContextInfo, bar, histories, benchmark, positions,
+                        execution_prices, frozen_prices, sellable=None):
+    """Shared daily risk and rebalance logic; returns (status, targets)."""
     balance, _ = _account_snapshot(ContextInfo)
+    if STRATEGY_MODE == 'fixed_baseline':
+        if _simulation_mode(ContextInfo):
+            raise RuntimeError('Fixed baseline is backtest-only')
+        recovered = False
+        if FIXED_BASELINE_MARKET_FILTER:
+            if benchmark['stress'] and ContextInfo.risk_off_until < 0:
+                ContextInfo.risk_off_until = bar + EQUITY_RISK_OFF_COOLDOWN
+                print('FIXED_EQUITY_RISK_OFF_18:', benchmark['reason'], 'bar:', bar)
+            if (ContextInfo.risk_off_until >= 0
+                    and bar > ContextInfo.risk_off_until
+                    and benchmark['recovered'] and not benchmark['stress']):
+                ContextInfo.risk_off_until = -1
+                recovered = True
+                print('FIXED_EQUITY_RECOVERED_18:', 'bar:', bar)
+        equity_blocked = FIXED_BASELINE_MARKET_FILTER and ContextInfo.risk_off_until >= 0
+        force_exit = equity_blocked and any(symbol in EQUITY_ETFS for symbol in positions)
+        if (not force_exit and not recovered and ContextInfo.rotation_last_bar >= 0
+                and bar - ContextInfo.rotation_last_bar < REBALANCE_INTERVAL):
+            return 'idle', None
+        targets = (equity_momentum_targets(histories) if EQUITY_MOMENTUM_ENABLED
+                   else fixed_baseline_targets(equity_blocked))
+        missing = set(targets['selected']) - set(execution_prices) - set(frozen_prices)
+        if missing:
+            raise RuntimeError('Fixed baseline lacks execution bars: ' + ','.join(sorted(missing)))
+        if frozen_prices:
+            targets = reserve_suspended_targets(
+                targets, positions, frozen_prices, balance,
+                max_holdings=4 if EQUITY_MOMENTUM_ENABLED else MAX_HOLDINGS)
+        targets = apply_cash_sweep(targets, enabled=FIXED_CASH_SWEEP_ENABLED)
+        if (targets.get('cash_sweep') and CASH_SWEEP_SYMBOL not in execution_prices
+                and CASH_SWEEP_SYMBOL not in frozen_prices):
+            raise RuntimeError('Cash sweep lacks execution bar: ' + CASH_SWEEP_SYMBOL)
+        print('FIXED_CASH_SWEEP_21_TARGET:' if FIXED_CASH_SWEEP_ENABLED else
+              'EQUITY_MOMENTUM_19_TARGET:' if EQUITY_MOMENTUM_ENABLED else
+              'FIXED_MARKET_FILTER_18_TARGET:' if FIXED_BASELINE_MARKET_FILTER
+              else 'FIXED_NO_GOLD_20_TARGET:' if '518880.SH' not in FIXED_BASELINE_WEIGHTS
+              else 'FIXED_BASELINE_17_TARGET:', 'bar:', bar, 'weights:', targets['weights'],
+              'cash:', targets['cash_weight'],
+              'momentum:', targets.get('momentum_60', {}))
+        done = _execute_targets(ContextInfo, targets, positions, execution_prices,
+                                balance, frozen_prices, sellable)
+        ContextInfo.rotation_last_bar = bar
+        return ('done' if done else 'deferred'), targets
+    if ContextInfo.peak_balance is None:
+        ContextInfo.peak_balance = balance
+        ContextInfo.risk_reference_balance = balance
     if balance > ContextInfo.peak_balance:
         ContextInfo.peak_balance = balance
     drawdown = (ContextInfo.peak_balance - balance) / ContextInfo.peak_balance
@@ -898,27 +1276,140 @@ def handlebar(ContextInfo):
             'cash_weight': 1.0,
         }
         targets = reserve_suspended_targets(targets, positions, frozen_prices, balance)
+        targets = apply_cash_sweep(targets)
         print('PORTFOLIO_RISK_OFF_HOLD:', 'global_drawdown:', drawdown,
               'cannot_liquidate_suspended:', sorted(frozen_prices))
-        _execute_targets(ContextInfo, targets, positions, execution_prices, balance, frozen_prices)
+        done = _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
+                                frozen_prices, sellable)
         ContextInfo.rotation_last_bar = bar
-        return
+        return ('done' if done else 'deferred'), targets
 
     equity_blocked = ContextInfo.risk_off_until >= 0
     force_equity_exit = equity_blocked and any(symbol in EQUITY_ETFS for symbol in positions)
     if (not force_equity_exit and ContextInfo.rotation_last_bar >= 0
             and bar - ContextInfo.rotation_last_bar < REBALANCE_INTERVAL):
-        return
+        return 'idle', None
 
     tradable_histories = {symbol: values for symbol, values in histories.items()
                           if symbol in execution_prices}
     targets = build_targets(tradable_histories, positions, equity_blocked, balance)
     targets = reserve_suspended_targets(targets, positions, frozen_prices, balance)
+    targets = apply_cash_sweep(targets)
     print('ETF rebalance bar:', bar, 'selected:', targets['selected'])
     print('Target weights:', targets['weights'], 'cash:', targets['cash_weight'])
     print('Forecast features:', targets['features'], 'excluded:', targets['rejected'])
-    _execute_targets(ContextInfo, targets, positions, execution_prices, balance, frozen_prices)
+    done = _execute_targets(ContextInfo, targets, positions, execution_prices, balance,
+                            frozen_prices, sellable)
     ContextInfo.rotation_last_bar = bar
+    return ('done' if done else 'deferred'), targets
+
+
+def equity_momentum_targets(histories):
+    """Rank completed bars only; keep defensive allocations and equity budget."""
+    momentum = {}
+    for symbol in EQUITY_MOMENTUM_POOL:
+        closes = histories.get(symbol)
+        if closes is None or len(closes) < EQUITY_MOMENTUM_WINDOW + 2:
+            raise RuntimeError('Momentum history unavailable: ' + symbol)
+        completed = [_finite_positive(value)
+                     for value in closes[-(EQUITY_MOMENTUM_WINDOW + 2):-1]]
+        if any(value is None for value in completed):
+            raise RuntimeError('Invalid momentum history: ' + symbol)
+        momentum[symbol] = completed[-1] / completed[0] - 1
+    selected = sorted(momentum, key=lambda symbol: (-momentum[symbol], symbol))[:2]
+    targets = fixed_baseline_targets(equity_blocked=True)
+    for symbol in selected:
+        targets['weights'][symbol] = 0.10
+    targets['selected'] = selected + targets['selected']
+    targets['cash_weight'] = 1 - sum(targets['weights'].values())
+    targets['momentum_60'] = momentum
+    return targets
+
+
+def fixed_baseline_targets(equity_blocked=False):
+    """Fixed target weights, without signal screening or risk-off overlays."""
+    if (not FIXED_BASELINE_WEIGHTS
+            or any(symbol not in ETF_UNIVERSE for symbol in FIXED_BASELINE_WEIGHTS)
+            or any(not isfinite(weight) or weight <= 0 or weight > MAX_SINGLE_WEIGHT
+                   for weight in FIXED_BASELINE_WEIGHTS.values())
+            or sum(FIXED_BASELINE_WEIGHTS.values()) > MAX_TOTAL_EXPOSURE + 1e-12):
+        raise ValueError('Invalid fixed baseline weights or exposure limits')
+    weights = {symbol: FIXED_BASELINE_WEIGHTS.get(symbol, 0.0) for symbol in ETF_UNIVERSE}
+    if equity_blocked:
+        for symbol in EQUITY_ETFS:
+            weights[symbol] = 0.0
+    return {
+        'selected': [symbol for symbol in FIXED_BASELINE_WEIGHTS if weights[symbol] > 0],
+        'weights': weights,
+        'cash_weight': 1 - sum(weights.values()),
+    }
+
+
+def simulation_prices(ContextInfo):
+    ticks = ContextInfo.get_full_tick(list(ETF_UNIVERSE)) or {}
+    prices = {}
+    for symbol in ETF_UNIVERSE:
+        tick = ticks.get(symbol) or {}
+        price = _finite_positive(tick.get('lastPrice'))
+        if price is not None:
+            prices[symbol] = price
+    return prices
+
+
+def _simulation_handlebar(ContextInfo):
+    """Paper trading: act on the latest daily bar once per day inside the trade window."""
+    from datetime import datetime
+    from time import time
+
+    if getattr(ContextInfo, 'period', '1d') != '1d':
+        raise RuntimeError('Simulation trading requires a daily (1d) QMT main chart')
+    if not ContextInfo.is_last_bar():
+        return
+    now = datetime.now()
+    today = now.strftime('%Y%m%d')
+    clock = now.strftime('%H%M%S')
+    if now.weekday() >= 5 or not SIM_TRADE_START <= clock <= SIM_TRADE_END:
+        return
+    if ContextInfo.sim_done_date == today:
+        return
+    if time() - ContextInfo.sim_last_attempt < SIM_RETRY_SECONDS:
+        return
+    ContextInfo.sim_last_attempt = time()
+    if _has_open_orders(ContextInfo):
+        print('SIM_WAIT: open orders not yet final')
+        return
+
+    execution_prices = simulation_prices(ContextInfo)
+    positions = _positions(ContextInfo)
+    missing = sorted(set(positions) - set(execution_prices))
+    if missing:
+        print('SIM_WAIT: no latest price for held ETFs', missing)
+        return
+    sellable = _sellable_positions(ContextInfo)
+
+    pending = ContextInfo.sim_pending
+    if pending is not None and pending[0] == today:
+        balance, _ = _account_snapshot(ContextInfo)
+        done = _execute_targets(ContextInfo, pending[1], positions, execution_prices,
+                                balance, {}, sellable)
+    else:
+        bar = int(ContextInfo.barpos)
+        close_data = ContextInfo.get_history_data(forecast_history_count(), '1d', 'close')
+        histories = {symbol: close_data.get(symbol, []) for symbol in ETF_UNIVERSE
+                     if len(close_data.get(symbol, [])) >= HISTORY_COUNT}
+        benchmark = analyze_benchmark(histories.get('510300.SH'))
+        if benchmark is None or not histories:
+            raise RuntimeError('Benchmark history unavailable; no orders submitted')
+        status, targets = _decide_and_execute(
+            ContextInfo, bar, histories, benchmark, positions,
+            execution_prices, {}, sellable)
+        done = status != 'deferred'
+        if not done:
+            ContextInfo.sim_pending = (today, targets)
+    if done:
+        ContextInfo.sim_done_date = today
+        ContextInfo.sim_pending = None
+        print('SIM_DAY_DONE:', today)
 
 
 def suspension_valuation(positions, reports, date):
@@ -943,11 +1434,11 @@ def suspension_valuation(positions, reports, date):
     return frozen
 
 
-def reserve_suspended_targets(targets, positions, frozen_prices, balance):
+def reserve_suspended_targets(targets, positions, frozen_prices, balance, max_holdings=None):
     """Reserve frozen exposure before allocating any tradable target weights."""
     reserved = sum(positions[symbol] * price for symbol, price in frozen_prices.items()) / balance
     remaining = max(0.0, MAX_TOTAL_EXPOSURE - reserved)
-    slots = max(0, MAX_HOLDINGS - len(frozen_prices))
+    slots = max(0, (MAX_HOLDINGS if max_holdings is None else max_holdings) - len(frozen_prices))
     selected = [symbol for symbol in targets['selected']
                 if symbol not in frozen_prices][:slots]
     wanted = sum(targets['weights'][symbol] for symbol in selected)
@@ -969,7 +1460,7 @@ def audit_missing_bars(ContextInfo, symbols, date):
     result = ContextInfo.get_market_data_ex(
         fields=['open', 'close', 'volume'], stock_code=list(symbols), period='1d',
         start_time='', end_time=date + '235959', count=20,
-        dividend_type='none', fill_data=False, subscribe=False,
+        dividend_type=_price_basis(ContextInfo), fill_data=False, subscribe=False,
     )
     if not isinstance(result, dict):
         raise RuntimeError('Unexpected broker data audit response')
@@ -1001,7 +1492,7 @@ def audit_missing_bars(ContextInfo, symbols, date):
 
 
 def execution_open_prices(ContextInfo):
-    """Require exact-date raw opens, never use the latest available older bar."""
+    """Require dated opens matching the panel basis, never fill missing bars."""
     from datetime import datetime, timedelta, timezone
 
     if getattr(ContextInfo, 'period', '1d') != '1d':
@@ -1015,7 +1506,8 @@ def execution_open_prices(ContextInfo):
         start_time=date, end_time=date + '235959', count=-1,
         fill_data=False, subscribe=False,
     )
-    data = ContextInfo.get_market_data_ex(dividend_type='none', **query)
+    basis = _price_basis(ContextInfo)
+    data = ContextInfo.get_market_data_ex(dividend_type=basis, **query)
     chart_data = ContextInfo.get_market_data_ex(dividend_type='follow', **query)
     if not isinstance(data, dict) or not isinstance(chart_data, dict):
         raise RuntimeError('Unexpected QMT execution data response; no orders submitted')
@@ -1047,10 +1539,10 @@ def execution_open_prices(ContextInfo):
                 'PRICE_BASIS_MISMATCH: ' + date + ' ' + symbol
                 + ' raw_open=' + str(price) + ' follow_open=' + str(chart_price)
                 + ' context_dividend_type=' + str(getattr(ContextInfo, 'dividend_type', 'unavailable'))
-                + '; use an unadjusted daily backtest chart; no orders submitted')
+                + '; explicit and panel price bases must agree; no orders submitted')
         prices[symbol] = price
-    print('EXECUTION_RAW_OPEN:', date, prices)
-    if date == '20170830' and '511010.SH' in prices:
+    print('EXECUTION_BASIS_OPEN:', basis, date, prices)
+    if basis == 'none' and date == '20170830' and '511010.SH' in prices:
         legacy = ContextInfo.get_history_data(1, '1d', 'open').get('511010.SH', [])
         print('EXECUTION_PRICE_AUDIT:', date, '511010.SH',
               'legacy_open:', list(legacy), 'dated_raw_open:', prices['511010.SH'])

@@ -1,10 +1,15 @@
-# Research 目录导航
+# 研究回测区导航
+
+QMT研究入口位于 `qmt\qmt_etf_rotation.py`，实验20与21模拟盘入口位于同级
+`paper_trading`；`live_trading` 暂为预留，不要从研究入口直接切换为实盘下单。
+本区可选依赖在 `requirements.txt`；实验导出与图表统一放入项目根目录的
+`实验数据`，编号运行默认目录为 `实验数据\research_charts\runs`。
 
 这个目录里有几组名称相似、但负责不同步骤的模块。先按你要做的事情找入口，不要只凭文件名判断是否重复。
 
 ## QMT 内置环境验证
 
-[qmt_fractional_probe.py](../strategies/qmt_fractional_probe.py) 是参照客户端
+[qmt_fractional_probe.py](qmt/qmt_fractional_probe.py) 是参照客户端
 `PY简单示例.py` 和 `机器学习回测示例.py` 的 `init/handlebar` 接口编写的独立诊断策略。
 在 QMT 策略编辑器中选择 Python 3.12，将该文件内容粘贴到新建的临时模型运行。
 文件为纯 ASCII，与示例要求的 GBK 编码兼容；不要覆盖券商示例或已有策略。

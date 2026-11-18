@@ -134,8 +134,10 @@ dist/
 
 *.json
 
-# Generated offline research charts
-backend/research_charts/
+# Local backups and generated offline research results
+/.qmt_bridge/
+/备份/
+/实验数据/research_charts/
 *.png
 *.jpg
 *.jpeg

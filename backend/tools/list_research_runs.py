@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from research.experiment_runs import DEFAULT_RUN_ROOT, KINDS, latest_completed, read_runs
+from research_backtest.experiment_runs import DEFAULT_RUN_ROOT, KINDS, latest_completed, read_runs
 
 
 def main():
