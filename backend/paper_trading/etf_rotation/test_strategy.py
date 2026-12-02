@@ -170,20 +170,26 @@ class StrategyTests(unittest.TestCase):
         )
         budgets = {'equity': 0.6}
         decision = generate_decision(panel, budgets, self.parameters, as_of_index=6)
-        tensor_prices = torch.as_tensor(prices, dtype=torch.float32)
-        features = _precompute_features(torch, tensor_prices, [self.parameters])
-        reference = _candidate_targets(
-            torch, tensor_prices, panel.groups, budgets, self.parameters, features,
-        )
-
         selected_by_strategy = [
             signal.symbol for signal in decision.signals if signal.selected
         ]
-        selected_by_search = [
-            symbol for symbol, weight in zip(symbols, reference[6]) if weight > 0
-        ]
         self.assertEqual(selected_by_strategy, ['ETF0003'])
-        self.assertEqual(selected_by_search, selected_by_strategy)
+
+        devices = ['cpu']
+        if torch.cuda.is_available():
+            devices.append('cuda:0')
+        for device in devices:
+            tensor_prices = torch.as_tensor(
+                prices, dtype=torch.float32, device=device,
+            )
+            features = _precompute_features(torch, tensor_prices, [self.parameters])
+            reference = _candidate_targets(
+                torch, tensor_prices, panel.groups, budgets, self.parameters, features,
+            )
+            selected_by_search = [
+                symbol for symbol, weight in zip(symbols, reference[6]) if weight > 0
+            ]
+            self.assertEqual(selected_by_search, selected_by_strategy, device)
 
     def test_backtest_lets_holdings_drift_between_rebalances(self):
         prices = np.asarray([[100], [100], [110], [121]], dtype=np.float64)
@@ -196,6 +202,65 @@ class StrategyTests(unittest.TestCase):
 
         self.assertAlmostEqual(metrics['total_net_return'], 0.105, places=10)
         self.assertAlmostEqual(float(np.prod(1 + daily_net[1:]) - 1), 0.105, places=10)
+
+    def test_backtest_charges_trading_cost_when_delayed_target_executes(self):
+        parameters = SearchParameters(1, 2, 3, 1, 1, 1, 0.15)
+        prices = np.asarray([[100], [100], [110], [110]], dtype=np.float64)
+        targets = np.asarray([[1], [0], [0], [0]], dtype=np.float64)
+
+        _, daily_net = _simulate(
+            prices, self.panel.dates[:4], targets, parameters, 10, 1, 4,
+        )
+
+        self.assertAlmostEqual(daily_net[1], 1.10 / 1.001 - 1, places=10)
+        self.assertAlmostEqual(daily_net[2], -0.001, places=10)
+
+    def assert_backtest(self, prices, targets, cost_bps, expected_returns, traded):
+        parameters = SearchParameters(1, 2, 3, 1, 1, 1, 0.15)
+        dates = self.panel.dates[:len(prices)]
+        prices = np.asarray(prices, dtype=np.float64)
+        targets = np.asarray(targets, dtype=np.float64)
+        metrics, daily_net = _simulate(
+            prices, dates, targets, parameters, cost_bps, 1, len(dates),
+        )
+        np.testing.assert_allclose(daily_net, expected_returns, rtol=0, atol=1e-12)
+        self.assertAlmostEqual(
+            metrics['one_way_turnover_per_year'], traded * 252 / len(daily_net),
+        )
+        if torch is not None:
+            devices = ['cpu', 'cuda:0'] if torch.cuda.is_available() else ['cpu']
+            for device in devices:
+                with self.subTest(device=device):
+                    actual = _batch_metrics(
+                        torch, torch.as_tensor(prices, device=device),
+                        torch.as_tensor(targets, device=device).unsqueeze(0),
+                        dates, [parameters], cost_bps, ((1, len(dates)),),
+                    )[0][0]
+                    for metric in (
+                        'total_net_return', 'max_drawdown', 'one_way_turnover_per_year',
+                    ):
+                        self.assertAlmostEqual(actual[metric], metrics[metric])
+
+    def test_missing_execution_quote_does_not_buy_or_charge_fees(self):
+        self.assert_backtest(
+            [[100], [np.nan], [100], [100]],
+            [[1], [0], [0], [0]], 10, [0, 0, 0], 0,
+        )
+
+    def test_missing_quote_freezes_holding_until_it_can_be_sold(self):
+        self.assert_backtest(
+            [[100, 100], [100, 100], [np.nan, 100], [80, 100], [80, 110]],
+            [[1, 0], [0, 1], [0, 1], [0, 0], [0, 0]],
+            0, [0, 0, -0.2, 0.1], 3,
+        )
+
+    def test_fees_reduce_cash_and_change_later_turnover(self):
+        correction = 0.5 / 0.995 - 0.5
+        self.assert_backtest(
+            [[100], [100], [100], [100]],
+            [[0.5], [0.5], [0], [0]],
+            100, [0, -0.005, -0.01 * correction], 0.5 + correction,
+        )
 
     @unittest.skipIf(torch is None, 'PyTorch is not installed')
     def test_batch_backtest_matches_drift_aware_simulation(self):
@@ -240,6 +305,48 @@ class StrategyTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     actual[metric], expected[metric], places=5, msg=metric,
                 )
+
+    @unittest.skipUnless(
+        torch is not None and torch.cuda.is_available(),
+        'CUDA is not available',
+    )
+    def test_cuda_batch_backtest_matches_drift_aware_simulation(self):
+        prices = np.asarray([
+            [100, 100],
+            [100, 101],
+            [110, 102],
+            [121, 104],
+            [115, 106],
+            [120, 108],
+            [125, 110],
+        ], dtype=np.float32)
+        targets = np.zeros_like(prices)
+        targets[0] = (0.4, 0.2)
+        targets[3] = (0.2, 0.4)
+        dates = self.panel.dates[:len(prices)]
+        expected, _ = _simulate(
+            prices, dates, targets, self.parameters, 6.5, 0, len(dates), 1,
+        )
+        actual = _batch_metrics(
+            torch,
+            torch.as_tensor(prices, device='cuda:0'),
+            torch.as_tensor(targets, device='cuda:0').unsqueeze(0),
+            dates,
+            [self.parameters],
+            6.5,
+            ((0, len(dates)),),
+            1,
+        )[0][0]
+
+        for metric in (
+            'total_net_return',
+            'annualized_net_return',
+            'max_drawdown',
+            'annualized_sharpe',
+            'one_way_turnover_per_year',
+            'invested_day_fraction',
+        ):
+            self.assertAlmostEqual(actual[metric], expected[metric], places=5, msg=metric)
 
 
 if __name__ == '__main__':

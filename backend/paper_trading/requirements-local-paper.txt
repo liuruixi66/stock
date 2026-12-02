@@ -1,0 +1,3 @@
+# The direct ETF and K9 simulators require QMT's Python 3.12 environment and xtquant.
+# xtquant is supplied by the installed QMT client; it is not installed from this file.
+# Ledger/report-only commands and the legacy internal-feed consumer use the standard library.

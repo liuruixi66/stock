@@ -377,6 +377,25 @@ def _candidate_targets(torch, prices, groups, group_budgets, parameters, feature
     return result[0].detach().cpu().numpy()
 
 
+def _validate_cost_bps(cost_bps: float) -> None:
+    if not math.isfinite(cost_bps) or not 0 <= cost_bps < 10000:
+        raise ValueError('cost_bps must be finite and in [0, 10000)')
+
+
+def _execute_rebalance(weights, target, can_trade, cost_rate, where):
+    """Trade in units of pre-fee NAV; keep unquoted positions unchanged."""
+    delta = where(can_trade, target - weights, 0.0)
+    sells = (-delta).clip(min=0)
+    buys = delta.clip(min=0)
+    cash = 1 - weights.sum(axis=-1, keepdims=True)
+    cash = (cash + sells.sum(axis=-1, keepdims=True) * (1 - cost_rate)).clip(min=0)
+    buy_total = buys.sum(axis=-1, keepdims=True)
+    required = buy_total * (1 + cost_rate)
+    scale = (cash / where(required > 0, required, 1.0)).clip(max=1)
+    buys = buys * scale
+    return weights - sells + buys, (sells + buys).sum(axis=-1)
+
+
 def _simulate(
     prices: np.ndarray, dates: tuple[str, ...], sparse_targets: np.ndarray,
     parameters: SearchParameters, cost_bps: float, start_index: int, end_index: int,
@@ -388,15 +407,16 @@ def _simulate(
     if not 0 <= start_index < end_index <= day_count:
         raise ValueError('Invalid evaluation date range')
     _validate_rebalance_offset(rebalance_offset)
-    if not math.isfinite(cost_bps) or cost_bps < 0:
-        raise ValueError('cost_bps must be finite and nonnegative')
+    _validate_cost_bps(cost_bps)
 
-    previous, current = prices[:-1].astype(np.float64), prices[1:].astype(np.float64)
-    valid = np.isfinite(previous) & np.isfinite(current) & (previous > 0) & (current > 0)
-    asset_returns = np.zeros_like(previous, dtype=np.float64)
-    np.divide(current, previous, out=asset_returns, where=valid)
-    asset_returns[valid] -= 1
-    asset_returns = np.nan_to_num(asset_returns, nan=0.0, posinf=0.0, neginf=0.0)
+    quotes = np.isfinite(prices) & (prices > 0)
+    rows = np.arange(day_count)[:, None]
+    last_quote = np.maximum.accumulate(np.where(quotes, rows, -1), axis=0)
+    marks = np.take_along_axis(prices, last_quote.clip(min=0), axis=0).astype(np.float64)
+    marks[last_quote < 0] = 1.0
+    relatives = np.ones_like(marks[:-1])
+    np.divide(marks[1:], marks[:-1], out=relatives, where=last_quote[:-1] >= 0)
+    asset_returns = relatives - 1
 
     period_count = day_count - 1
     net = np.zeros(period_count, dtype=np.float64)
@@ -411,16 +431,18 @@ def _simulate(
             )
             if ((day_index - 1 + rebalance_offset) % parameters.rebalance_days == 0
                     and signal_index >= 0):
-                target = sparse_targets[signal_index]
-                turnover[day_index] = np.abs(target - weights).sum()
-                weights = target.astype(np.float64, copy=True)
+                weights, turnover[day_index] = _execute_rebalance(
+                    weights, sparse_targets[signal_index], quotes[day_index],
+                    cost_rate, np.where,
+                )
 
-        gross = float(np.sum(weights * asset_returns[day_index]))
-        if gross <= -1:
-            raise ValueError('Portfolio return reached -100% or lower')
+        daily_return = float(np.sum(weights * asset_returns[day_index]))
         invested[day_index] = weights.sum()
-        net[day_index] = (1 + gross) * (1 - turnover[day_index] * cost_rate) - 1
-        weights *= (1 + asset_returns[day_index]) / (1 + gross)
+        net[day_index] = daily_return - turnover[day_index] * cost_rate
+        growth = 1 + net[day_index]
+        if not math.isfinite(growth) or growth <= 0:
+            raise ValueError('Portfolio net value is nonfinite or nonpositive')
+        weights = weights * relatives[day_index] / growth
 
     return_indices = np.arange(1, day_count)
     mask = (return_indices >= start_index) & (return_indices < end_index)
@@ -462,52 +484,52 @@ def _batch_metrics(
     rebalance_offset: int = 0,
 ) -> list[list[dict]]:
     _validate_rebalance_offset(rebalance_offset)
-    if not math.isfinite(cost_bps) or cost_bps < 0:
-        raise ValueError('cost_bps must be finite and nonnegative')
+    _validate_cost_bps(cost_bps)
     batch_count, day_count, symbol_count = targets.shape
+    rebalance_days = [item.rebalance_days for item in parameters]
     intervals = torch.tensor(
-        [item.rebalance_days for item in parameters],
+        rebalance_days,
         dtype=torch.long, device=prices.device,
     ).view(batch_count)
+    cadences = set(rebalance_days)
     weights = torch.zeros(
         (batch_count, symbol_count), dtype=torch.float64, device=prices.device,
     )
-    prices_for_metrics = prices.to(torch.float64)
-    returns = prices_for_metrics[1:] / prices_for_metrics[:-1] - 1
-    returns = torch.nan_to_num(returns, nan=0.0, posinf=0.0, neginf=0.0)
+    quotes = torch.isfinite(prices) & (prices > 0)
+    rows = torch.arange(day_count, device=prices.device).unsqueeze(1)
+    last_quote = torch.where(quotes, rows, -1).cummax(dim=0).values
+    marks = prices.gather(0, last_quote.clamp(min=0)).to(torch.float64)
+    marks = torch.where(last_quote >= 0, marks, 1.0)
+    relatives = torch.where(last_quote[:-1] >= 0, marks[1:] / marks[:-1], 1.0)
+    returns = relatives - 1
     net = torch.zeros(
         (batch_count, day_count - 1), dtype=torch.float64, device=prices.device,
     )
     turnover = torch.zeros_like(net)
     invested = torch.zeros_like(net)
-    batch_indices = torch.arange(batch_count, device=prices.device)
+    invalid_nav = torch.zeros(batch_count, dtype=torch.bool, device=prices.device)
+    cost_rate = cost_bps / 10000
     for day_index in range(day_count - 1):
-        if day_index > 0:
-            absolute_signal_index = day_index - 1 + rebalance_offset
-            signal_indices = (
-                (absolute_signal_index // intervals) * intervals - rebalance_offset
+        absolute_signal_index = day_index - 1 + rebalance_offset
+        if day_index > 0 and any(absolute_signal_index % days == 0 for days in cadences):
+            scheduled = absolute_signal_index % intervals == 0
+            weights, turnover[:, day_index] = _execute_rebalance(
+                weights, targets[:, day_index - 1, :],
+                scheduled.unsqueeze(1) & quotes[day_index], cost_rate, torch.where,
             )
-            scheduled = (
-                (absolute_signal_index % intervals == 0) & (signal_indices >= 0)
-            )
-            candidate_indices = signal_indices.clamp(min=0)
-            targets_for_day = targets[
-                batch_indices, candidate_indices, :
-            ].to(torch.float64)
-            traded = torch.abs(targets_for_day - weights).sum(dim=1)
-            turnover[:, day_index] = torch.where(
-                scheduled, traded, torch.zeros_like(traded),
-            )
-            weights = torch.where(scheduled.unsqueeze(1), targets_for_day, weights)
 
-        gross = (weights * returns[day_index].unsqueeze(0)).sum(dim=1)
-        if torch.any(gross <= -1):
-            raise ValueError('Portfolio return reached -100% or lower')
+        daily_return = (weights * returns[day_index]).sum(dim=1)
         invested[:, day_index] = weights.sum(dim=1)
-        net[:, day_index] = (
-            (1 + gross) * (1 - turnover[:, day_index] * (cost_bps / 10000)) - 1
-        )
-        weights = weights * (1 + returns[day_index].unsqueeze(0)) / (1 + gross).unsqueeze(1)
+        net[:, day_index] = daily_return - turnover[:, day_index] * cost_rate
+        growth = 1 + net[:, day_index]
+        valid_nav = torch.isfinite(growth) & (growth > 0)
+        invalid_nav |= ~valid_nav
+        weights = weights * relatives[day_index] / torch.where(
+            valid_nav, growth, 1.0,
+        ).unsqueeze(1)
+
+    if torch.any(invalid_nav):
+        raise ValueError('Portfolio net value is nonfinite or nonpositive')
 
     return_indices = torch.arange(1, day_count, dtype=torch.long, device=prices.device)
     results = [[] for _ in parameters]
@@ -712,8 +734,7 @@ def run_search(
 
     panel = load_panel(csv_path, price_column)
     budgets = parse_budgets(budget_text, tuple(sorted(set(panel.groups))))
-    if not math.isfinite(cost_bps) or cost_bps < 0:
-        raise ValueError('cost_bps must be finite and nonnegative')
+    _validate_cost_bps(cost_bps)
     _validate_rebalance_offset(rebalance_offset)
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError('batch_size must be a positive integer')
@@ -812,8 +833,11 @@ def run_search(
             'Research only; no order submission, account access or live-trading eligibility.',
             'The input universe must be point-in-time correct; current constituents create survivorship bias.',
             'The final test period must remain untouched after reviewing this report.',
-            'Costs are a flat one-way basis-point estimate; minimum commission, spread, impact, '
-            'suspensions, corporate-action cashflows and partial fills are not modeled.',
+            'Signals execute at the next trading row close; an ETF without a quote does not '
+            'trade and remains valued at its last valid quote until a new quote is available.',
+            'Fees are deducted from cash at a flat one-way rate. Target weights use pre-fee NAV; '
+            'buys are scaled to fit cash after sells and fees. Minimum commission, spread, '
+            'market impact, corporate-action cashflows and order-book fills are not modeled.',
             'Cash earns zero; the volatility scaler uses a conservative weighted-asset-volatility '
             'bound, not covariance optimization.',
             'ETF group labels and budgets are supplied by the caller and are not inferred.',

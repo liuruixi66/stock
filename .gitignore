@@ -136,6 +136,8 @@ dist/
 
 # Local backups and generated offline research results
 /.qmt_bridge/
+/backend/paper_trading/etf_group_paper.lock
+/backend/paper_trading/etf_group_paper_state.json.*.tmp
 /备份/
 /实验数据/research_charts/
 *.png
@@ -144,3 +146,7 @@ dist/
 *.gif
 *.svg
 *.txt
+
+# Local realtime paper ledger, journals, and OS writer lock (never broker state).
+/backend/paper_trading/local_paper_data/
+!/backend/paper_trading/requirements-local-paper.txt
