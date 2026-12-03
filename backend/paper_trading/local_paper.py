@@ -57,7 +57,7 @@ class Model:
     initial_cash_cents: int
     depth_unit: int
     volume_unit: int
-    commission_bps: int = 3
+    commission_bps: int | float = 3
     minimum_fee_cents: int = 500
     sell_tax_bps: int = 0
     slippage_bps: int = 5
@@ -75,8 +75,12 @@ class Model:
 
     def __post_init__(self):
         for key, value in asdict(self).items():
-            if key != 't0_symbols' and (type(value) is not int or value < 0):
+            if key not in ('t0_symbols', 'commission_bps') and (type(value) is not int or value < 0):
                 raise ValueError('Model parameters must be nonnegative integers: ' + key)
+        if (type(self.commission_bps) not in (int, float)
+                or not 0 <= self.commission_bps <= 1000
+                or self.commission_bps * 2 != int(self.commission_bps * 2)):
+            raise ValueError('Commission must be a nonnegative half-basis-point increment')
         if self.initial_cash_cents <= 0 or self.depth_unit not in (1, 100) \
                 or self.volume_unit not in (1, 100):
             raise ValueError('Positive capital and explicit 1/100 quote units are required')
@@ -100,7 +104,7 @@ class Model:
 
     def fee(self, turnover):
         return max(self.minimum_fee_cents,
-                   ceil_div(turnover * self.commission_bps, 10000)) if turnover else 0
+                   ceil_div(turnover * int(self.commission_bps * 2), 20000)) if turnover else 0
 
     def sell_tax(self, turnover):
         return ceil_div(turnover * self.sell_tax_bps, 10000) if turnover else 0

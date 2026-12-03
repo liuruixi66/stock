@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>量化实验台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar panel">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">↗</span>
+        <div><strong>量化实验台</strong><small>PAPER TRADING</small></div>
+      </div>
+      <div class="connection">
+        <span id="status" class="status" role="status" data-state="loading">正在连接</span>
+        <button id="refresh" type="button" class="refresh" aria-label="立即刷新" title="立即刷新">⟳</button>
+      </div>
+    </header>
+
+    <main>
+      <div class="overview">
+        <div>
+          <h1 id="experiment-title">实验概览</h1>
+          <p id="timestamps">模拟交易</p>
+        </div>
+        <label class="experiment-picker" for="experiment">当前实验
+          <select id="experiment" disabled><option>正在载入…</option></select>
+        </label>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section class="metrics" aria-label="账户概览">
+        <article class="metric panel"><span class="metric-label">账户权益</span><span class="metric-icon" aria-hidden="true">▱</span><strong id="equity">—</strong><small id="equity-note">总资产（含持仓）</small></article>
+        <article class="metric panel"><span class="metric-label">持仓市值</span><span class="metric-icon" aria-hidden="true">◔</span><strong id="market-value">—</strong><small id="market-note">当前持仓市值</small></article>
+        <article class="metric panel"><span class="metric-label">可用现金</span><span class="metric-icon" aria-hidden="true">▤</span><strong id="cash">—</strong><small>可用于交易</small></article>
+        <article class="metric panel"><span class="metric-label">实际持仓</span><span class="metric-icon" aria-hidden="true">▂▅▇</span><strong id="position-count">—</strong><small id="position-note">当前持仓数量</small></article>
+      </section>
+
+      <div class="charts">
+        <section class="chart panel" aria-labelledby="chart-title">
+          <div class="section-title"><h2 id="chart-title">账户权益走势</h2><span>每日最近估值</span></div>
+          <div class="chart-body">
+            <canvas id="history" role="img" aria-label="账户权益走势"></canvas>
+            <span id="chart-empty">等待账本数据</span>
+            <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+          </div>
+        </section>
+        <section class="progress-panel panel" aria-labelledby="progress-title">
+          <div class="section-title"><h2 id="progress-title">调仓进度</h2><span id="progress-note">目标持仓覆盖</span></div>
+          <div class="progress-line">
+            <progress id="progress-bar" value="0" max="1" aria-label="已持有的非零目标股票比例"></progress>
+            <strong id="coverage">— / —</strong>
+          </div>
+          <dl class="progress-stats">
+            <div><dt>尚未持有</dt><dd id="missing">—</dd></div>
+            <div><dt>待清仓</dt><dd id="exits">—</dd></div>
+            <div><dt id="filled-label">当日成交</dt><dd id="filled">—</dd></div>
+          </dl>
+        </section>
+      </div>
+
+      <section class="data panel" aria-label="实验明细">
+        <div class="data-toolbar">
+          <div class="tabs" role="tablist" aria-label="明细类别">
+            <button id="tab-positions" type="button" role="tab" aria-controls="detail" aria-selected="true" data-tab="positions">持仓 <span>—</span></button>
+            <button id="tab-targets" type="button" role="tab" aria-controls="detail" aria-selected="false" tabindex="-1" data-tab="targets">目标 <span>—</span></button>
+            <button id="tab-orders" type="button" role="tab" aria-controls="detail" aria-selected="false" tabindex="-1" data-tab="orders">委托 <span>—</span></button>
+          </div>
+          <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索股票代码…" aria-label="搜索股票代码"></label>
+        </div>
+        <div id="detail" role="tabpanel" aria-labelledby="tab-positions" tabindex="0">
+          <table role="table"><thead id="table-head" role="rowgroup"></thead><tbody id="table-body" role="rowgroup"></tbody></table>
+        </div>
+        <div class="table-foot"><span id="table-count">—</span><span>每 3 秒读取账本</span></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

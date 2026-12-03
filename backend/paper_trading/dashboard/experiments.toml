@@ -1,0 +1,4 @@
+[[experiments]]
+id = "k9"
+name = "K9 因子诊断"
+ledger = "../local_paper_data/k9_factor_diagnostic.sqlite3"

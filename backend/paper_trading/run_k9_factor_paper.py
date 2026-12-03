@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -27,6 +28,7 @@ from paper_trading.local_paper import (
     notional,
     trading_time,
     writer_lock,
+    encode,
 )
 from paper_trading.run_local_paper import quote_from_tick
 
@@ -56,7 +58,7 @@ def create_model(capital_cny: int, child_order_notional_cny: int = 50_000) -> Mo
         initial_cash_cents=capital_cny * 100,
         depth_unit=100,
         volume_unit=100,
-        commission_bps=2,
+        commission_bps=1.5,
         minimum_fee_cents=500,
         sell_tax_bps=10,
         slippage_bps=10,
@@ -86,6 +88,31 @@ def load_model(path: Path) -> Model:
     if 't0_symbols' in model_data:
         model_data['t0_symbols'] = tuple(model_data['t0_symbols'])
     return Model(**model_data)
+
+
+def migrate_commission(path: Path) -> None:
+    """Upgrade the old K9 rate while the caller holds the ledger writer lock."""
+    if not path.is_file():
+        raise FileNotFoundError('K9 ledger is not initialized: ' + str(path))
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT body FROM state WHERE id=1').fetchone()
+        if not row:
+            raise FileNotFoundError('K9 ledger is not initialized')
+        state = json.loads(row[0])
+        settings = state['settings']
+        if settings['model']['commission_bps'] != 2:
+            db.commit()
+            return
+        if any(o['status'] in ('OPEN', 'PARTIAL') for o in state['orders']):
+            raise RuntimeError('Cannot change commission while orders are open')
+        settings['model']['commission_bps'] = 1.5
+        state['fingerprint'] = hashlib.sha256(encode(settings).encode()).hexdigest()
+        db.execute('UPDATE state SET body=? WHERE id=1', (encode(state),))
+        db.execute('INSERT INTO events(timestamp, kind, body) VALUES (?, ?, ?)',
+                   (int(time.time() * 1000), 'COMMISSION_CHANGE',
+                    encode({'old_bps': 2, 'new_bps': 1.5})))
+        db.commit()
 
 
 class XtDataMarket:
@@ -775,9 +802,10 @@ def main(argv=None):
         if args.capital is None:
             parser.error('--capital is required with --init')
         model = create_model(args.capital, args.child_order_notional_cny)
-    else:
-        model = load_model(args.db)
     with writer_lock(args.db):
+        if not args.init:
+            migrate_commission(args.db)
+            model = load_model(args.db)
         ledger = Ledger(args.db, model, strategy.strategy_fingerprint())
         market = None
         signal_worker = None

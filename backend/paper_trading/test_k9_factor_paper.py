@@ -510,6 +510,32 @@ class K9RotationTests(unittest.TestCase):
         self.assertEqual(ledger.state['plan']['day'], '20261120')
 
 
+class CommissionRateTests(unittest.TestCase):
+    def test_k9_commission_rate_and_rounding(self):
+        model = create_model(100_000)
+        self.assertEqual(model.fee(1_000_000), 500)
+        self.assertEqual(model.fee(4_000_001), 601)
+        self.assertEqual(model.fee(10_000_000), 1500)
+
+    def test_existing_ledger_migrates_without_changing_holdings(self):
+        from paper_trading.run_k9_factor_paper import migrate_commission
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.sqlite3'
+            model = replace(create_model(100_000), commission_bps=2)
+            ledger = Ledger(path, model, 'test')
+            cash = ledger.state['cash']
+            ledger.close()
+            migrate_commission(path)
+            updated = load_model(path)
+            self.assertEqual(updated.commission_bps, 1.5)
+            ledger = Ledger(path, updated, 'test')
+            try:
+                self.assertEqual(ledger.state['cash'], cash)
+                self.assertEqual(ledger.db.execute("SELECT count(*) FROM events WHERE kind='COMMISSION_CHANGE'").fetchone()[0], 1)
+            finally:
+                ledger.close()
+
+
 class SellTaxTests(unittest.TestCase):
     def test_stock_sell_fill_records_and_deducts_sell_tax(self):
         self.assertIn('sell_tax_bps', Model.__dataclass_fields__)
