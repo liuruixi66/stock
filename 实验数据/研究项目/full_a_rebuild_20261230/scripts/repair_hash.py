@@ -1,0 +1,11 @@
+from pathlib import Path
+p = Path(__file__).with_name('full_a_account_20261230.py')
+s = p.read_bytes()
+i = s.find(b'digest.update')
+print(repr(s[i:i+200]))
+s = s.replace(b'digest.update(b"\x00")', b'digest.update(bytes([0]))')
+s = s.replace(b'digest.update(b"\r\n")', b'digest.update(b"\\n")')
+s = s.replace(b'digest.update(b"\n")', b'digest.update(b"\\n")')
+p.write_bytes(s)
+i = s.find(b'digest.update')
+print(repr(s[i:i+170]))

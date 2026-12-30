@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -24,6 +24,16 @@ def encode(value):
 
 def date_at(milliseconds):
     return datetime.fromtimestamp(milliseconds / 1000, CHINA).strftime('%Y%m%d')
+
+
+def unit_nav(state, equity_cents, timestamp=None):
+    """Undo units issued at each pre-deposit valuation. No timestamp means current cash."""
+    value = equity_cents
+    for entry in reversed(state.get('tf_deposits', ())):
+        if timestamp is None or entry['timestamp'] <= timestamp:
+            before = entry['equity_before_cents']
+            value = value / (before + entry['amount_cents']) * before
+    return value / state['settings']['model']['initial_cash_cents']
 
 
 def trading_time(milliseconds):
@@ -46,6 +56,13 @@ def notional(price, quantity):
     if quantity % LOT:
         raise ValueError('Only whole 100-share ETF lots are supported')
     return price * quantity // 10
+
+
+def position_value(mark, position):
+    """Only daily total-return simulation may carry adjusted fractional shares."""
+    if 'factor' in position and 'raw' in mark:
+        return round(mark['raw'] * position['quantity'] * 100)
+    return notional(mark['price'], position['quantity'])
 
 
 def ceil_div(value, divisor):
@@ -77,10 +94,12 @@ class Model:
         for key, value in asdict(self).items():
             if key not in ('t0_symbols', 'commission_bps') and (type(value) is not int or value < 0):
                 raise ValueError('Model parameters must be nonnegative integers: ' + key)
-        if (type(self.commission_bps) not in (int, float)
-                or not 0 <= self.commission_bps <= 1000
-                or self.commission_bps * 2 != int(self.commission_bps * 2)):
-            raise ValueError('Commission must be a nonnegative half-basis-point increment')
+        if type(self.commission_bps) not in (int, float):
+            raise ValueError('Commission must be a nonnegative thousandth-basis-point increment')
+        rate = Decimal(str(self.commission_bps))
+        if (not rate.is_finite() or not 0 <= rate <= 1000
+                or rate * 1000 != (rate * 1000).to_integral_value()):
+            raise ValueError('Commission must be a nonnegative thousandth-basis-point increment')
         if self.initial_cash_cents <= 0 or self.depth_unit not in (1, 100) \
                 or self.volume_unit not in (1, 100):
             raise ValueError('Positive capital and explicit 1/100 quote units are required')
@@ -103,8 +122,9 @@ class Model:
             raise ValueError('Duplicate T+0 symbols')
 
     def fee(self, turnover):
+        rate_millibps = int(Decimal(str(self.commission_bps)) * 1000)
         return max(self.minimum_fee_cents,
-                   ceil_div(turnover * int(self.commission_bps * 2), 20000)) if turnover else 0
+                   ceil_div(turnover * rate_millibps, 10_000_000)) if turnover else 0
 
     def sell_tax(self, turnover):
         return ceil_div(turnover * self.sell_tax_bps, 10000) if turnover else 0
@@ -302,7 +322,7 @@ class Ledger:
             mark = self.state['marks'].get(symbol)
             if mark is None:
                 raise RuntimeError('No valuation price for held symbol: ' + symbol)
-            market_value += notional(mark['price'], position['quantity'])
+            market_value += position_value(mark, position)
             if not 0 <= now - mark['timestamp'] <= self.model.max_quote_age_ms:
                 stale.append(symbol)
         return {
@@ -325,9 +345,13 @@ class Ledger:
             self.event(now, 'NAV', snapshot)
         return snapshot
 
+    def _plan_write(self):
+        """Join a caller's atomic plan-and-orders transaction, if present."""
+        return nullcontext() if self.db.in_transaction else self.transaction()
+
     def set_plan(self, now, targets, weights):
         day = date_at(now)
-        with self.transaction():
+        with self._plan_write():
             if self.state['last_signal_day'] == day:
                 raise RuntimeError('A plan already exists for this signal day')
             if any(type(q) is not int or q < 0 or q % LOT for q in targets.values()):
@@ -339,7 +363,8 @@ class Ledger:
             self.state['anchor'] = self.state['anchor'] or day
             self.event(now, 'PLAN', self.state['plan'])
 
-    def submit(self, now, symbol, side, quantity, limit, reference, tick_size=1):
+    def submit(self, now, symbol, side, quantity, limit, reference, tick_size=1,
+               *, retry_cancelled=False):
         if not trading_time(now) or self.state['day'] != date_at(now):
             raise ValueError('Order outside initialized trading day/window')
         if side not in ('BUY', 'SELL') or type(quantity) is not int or quantity <= 0 \
@@ -353,6 +378,7 @@ class Ledger:
             raise ValueError('No frozen plan')
         if any(order['plan_day'] == plan['day'] and order['symbol'] == symbol
                and order['side'] == side and order['status'] != 'FILLED'
+               and not (retry_cancelled and order['status'] == 'CANCELLED')
                for order in self.state['orders']):
             raise ValueError('No automatic retries within the same plan')
         order = {
@@ -361,7 +387,7 @@ class Ledger:
             'tax': 0,
             'plan_day': plan['day'], 'status': 'OPEN', 'turnover': 0, 'fee': 0, 'reason': None,
         }
-        with self.transaction():
+        with self._plan_write():
             if side == 'BUY' and self.reserve(order) > self.available_cash():
                 raise ValueError('Insufficient unreserved virtual cash')
             if side == 'SELL' and quantity > self.available_shares(symbol):
@@ -435,7 +461,16 @@ class Ledger:
                 self.state['previous_ticks'].pop(symbol, None)
                 self.event(now, 'QUOTE_BLOCKED', {'symbol': symbol, 'reason': 'stale/future/wrong day'})
                 return 'stale_or_wrong_day'
-            self.state['marks'][symbol] = {'price': quote.last, 'timestamp': quote.timestamp}
+            mark = {'price': quote.last, 'timestamp': quote.timestamp}
+            self.state['marks'][symbol] = mark
+
+            def reject(reason, **details):
+                # Keep the decision with the mark, including across recover(), which
+                # clears the previous ticks used to calculate matching liquidity.
+                mark['blocked'] = reason
+                self.event(now, 'QUOTE_BLOCKED', dict(symbol=symbol, reason=reason, **details))
+                return reason
+
             current = {
                 'timestamp': quote.timestamp, 'volume': quote.volume, 'credit': 0,
                 'last': quote.last,
@@ -447,9 +482,7 @@ class Ledger:
                 midpoint = (quote.bids[0][0] + quote.asks[0][0]) // 2
                 spread_bps = (quote.asks[0][0] - quote.bids[0][0]) * 10000 // midpoint
                 if spread_bps > self.model.max_spread_bps:
-                    self.event(now, 'QUOTE_BLOCKED', {
-                        'symbol': symbol, 'reason': 'spread_limit', 'spread_bps': spread_bps})
-                    return 'spread_limit'
+                    return reject('spread_limit', spread_bps=spread_bps)
             if previous is None or quote.halted or not trading_time(quote.timestamp) \
                     or not trading_time(now):
                 if previous is None and not quote.halted and trading_time(quote.timestamp) \
@@ -459,21 +492,19 @@ class Ledger:
             previous_last = previous.get('last', quote.last)
             jump_bps = abs(quote.last - previous_last) * 10000 // previous_last
             if jump_bps > self.model.max_tick_jump_bps:
-                self.event(now, 'QUOTE_BLOCKED', {
-                    'symbol': symbol, 'reason': 'price_jump', 'jump_bps': jump_bps})
-                return 'price_jump'
+                return reject('price_jump', jump_bps=jump_bps)
             for side, depth in (('bid', current['bid_depth']), ('ask', current['ask_depth'])):
                 old_depth = previous.get(side + '_depth', depth)
                 if old_depth and depth * 10000 < old_depth * (10000 - self.model.max_depth_drop_bps):
-                    self.event(now, 'QUOTE_BLOCKED', {
-                        'symbol': symbol, 'reason': 'depth_collapse', 'side': side,
-                        'previous_depth': old_depth, 'depth': depth})
-                    return 'depth_collapse'
+                    return reject('depth_collapse', side=side, previous_depth=old_depth, depth=depth)
             self._record_markouts(quote, now)
             gap = quote.timestamp - previous['timestamp']
             delta = quote.volume - previous['volume']
             if gap > self.model.max_gap_ms or delta < 0:
-                self.event(now, 'QUOTE_BLOCKED', {'symbol': symbol, 'reason': 'gap/volume reset'})
+                reject('gap/volume reset')
+                return
+            # A resting order must obey the same book requirement as a new order.
+            if (self.state['plan'] or {}).get('require_two_sided') and not (quote.bids and quote.asks):
                 return
             books = {
                 'BUY': [[p, q * self.model.depth_bps // 10000 // LOT * LOT] for p, q in quote.asks],

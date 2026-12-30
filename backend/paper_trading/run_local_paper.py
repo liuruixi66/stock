@@ -17,7 +17,7 @@ from paper_trading import qmt_etf_group_paper as strategy
 from paper_trading.internal_feed import LogFeed, MarketNotReady, feed_config, prepare_feed
 from paper_trading.local_paper import (
     LOT, Ledger, Model, Quote, ceil_div, date_at, encode,
-    import_qmt_log, milli, notional, trading_time, writer_lock,
+    import_qmt_log, milli, notional, trading_time, unit_nav, writer_lock,
 )
 
 LOG = logging.getLogger('local_paper')
@@ -350,6 +350,7 @@ class Rotation:
 
 def read_report(path):
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
         state = json.loads(db.execute('SELECT body FROM state WHERE id=1').fetchone()[0])
         latest = db.execute('SELECT body FROM daily_nav ORDER BY timestamp DESC LIMIT 1').fetchone()
         counts = dict(db.execute('SELECT kind,COUNT(*) FROM events GROUP BY kind'))
@@ -361,11 +362,11 @@ def read_report(path):
         navs = [json.loads(row[0]) for row in db.execute(
             'SELECT body FROM daily_nav ORDER BY timestamp')]
         navs = [nav for nav in navs if not nav['stale_marks']]
-        initial = state['settings']['model']['initial_cash_cents']
-        peak, drawdown = initial, 0.0
+        peak, drawdown = 1.0, 0.0
         for nav in navs:
-            peak = max(peak, nav['equity_cents'])
-            drawdown = max(drawdown, 1 - nav['equity_cents'] / peak)
+            value = unit_nav(state, nav['equity_cents'], nav['timestamp'])
+            peak = max(peak, value)
+            drawdown = max(drawdown, 1 - value / peak)
         traded = sum(fill['quantity'] for fill in fills)
         submitted = sum(order['quantity'] for order in state['orders'])
         slippage = sum(
@@ -393,7 +394,7 @@ def read_report(path):
             'fees_cents': sum(fill['fee_cents'] for fill in fills),
             'filled_shares': traded, 'unfilled_orders': unfilled,
             'share_fill_ratio': traded / submitted if submitted else None,
-            'observed_return': navs[-1]['equity_cents'] / initial - 1 if navs else None,
+            'observed_return': value - 1 if navs else None,
             'sampled_daily_drawdown': drawdown if navs else None,
             'daily_observations': len(navs),
             'target_shortfalls': {
@@ -427,6 +428,30 @@ def execution_fingerprint(poll_seconds):
     }).encode()).hexdigest()
 
 
+def migrate_etf_fee(path, poll_seconds):
+    # Migrate only the direct-feed strategy whose current runner can reopen this ledger.
+    with writer_lock(path), closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)) as db:
+        db.execute('BEGIN IMMEDIATE')
+        state = json.loads(db.execute('SELECT body FROM state WHERE id=1').fetchone()[0])
+        settings = state['settings']
+        model = settings['model']
+        if (settings['strategy'] != execution_fingerprint(poll_seconds)
+                or state['fingerprint'] != hashlib.sha256(encode(settings).encode()).hexdigest()
+                or model.get('sell_tax_bps', 0) != 0 or model['minimum_fee_cents'] != 500
+                or model['commission_bps'] not in (3, 0.341)):
+            raise ValueError('Unexpected ETF strategy or fee settings')
+        if model['commission_bps'] == 0.341:
+            return
+        if any(o['status'] in ('OPEN', 'PARTIAL') for o in state['orders']):
+            raise RuntimeError('Cannot change fees while orders are open')
+        model['commission_bps'] = 0.341
+        state['fingerprint'] = hashlib.sha256(encode(settings).encode()).hexdigest()
+        db.execute('UPDATE state SET body=? WHERE id=1', (encode(state),))
+        db.execute('INSERT INTO events(timestamp,kind,body) VALUES(?,?,?)',
+                   (int(time.time() * 1000), 'COMMISSION_CHANGE', encode({'old_bps': 3, 'new_bps': 0.341})))
+        db.commit()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -435,6 +460,7 @@ def main(argv=None):
     mode.add_argument('--check-feed', action='store_true')
     mode.add_argument('--report', action='store_true')
     mode.add_argument('--init', action='store_true')
+    mode.add_argument('--migrate-etf-fee', action='store_true')
     mode.add_argument('--import-qmt-log', type=Path)
     mode.add_argument('--prepare-feed', action='store_true',
                       help='Generate a standalone read-only script to import into QMT')
@@ -445,7 +471,7 @@ def main(argv=None):
     parser.add_argument('--depth-unit', type=int, choices=(1, 100))
     parser.add_argument('--volume-unit', type=int, choices=(1, 100))
     parser.add_argument('--t0-symbol', action='append', default=[])
-    parser.add_argument('--commission-bps', type=int, default=3)
+    parser.add_argument('--commission-bps', type=float, default=0.341)
     parser.add_argument('--minimum-fee-cents', type=int, default=500)
     parser.add_argument('--slippage-bps', type=int, default=5)
     parser.add_argument('--participation-bps', type=int, default=100)
@@ -457,6 +483,9 @@ def main(argv=None):
     parser.add_argument('--poll-seconds', type=float, default=2)
     parser.add_argument('--log-encoding', default='utf-8')
     args = parser.parse_args(argv)
+    if args.migrate_etf_fee:
+        migrate_etf_fee(args.db, args.poll_seconds)
+        return
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.prepare_feed:
         print('QMT internal read-only script (not started):',
@@ -532,7 +561,8 @@ def main(argv=None):
         model = Model(
             initial_cash_cents=args.capital * 100, depth_unit=args.depth_unit,
             volume_unit=args.volume_unit, t0_symbols=tuple(sorted(args.t0_symbol)),
-            commission_bps=args.commission_bps, minimum_fee_cents=args.minimum_fee_cents,
+            commission_bps=(int(args.commission_bps) if args.commission_bps.is_integer() else args.commission_bps),
+            minimum_fee_cents=args.minimum_fee_cents,
             slippage_bps=args.slippage_bps, participation_bps=args.participation_bps,
             depth_bps=args.depth_bps,
             child_order_notional_cents=args.child_order_notional_cny * 100,

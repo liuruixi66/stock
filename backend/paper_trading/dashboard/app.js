@@ -1,72 +1,48 @@
-'use strict';
+import {
+  api, count, costDetails, createChart, dailyReturn, dateLabel, displayQuotes, experimentSelection, experimentsChanged, experimentStatus, get, listedCoverage, matchesSecurity, percent, poolSample, price, quoteDetails, quoteSource, shortName, signed, status, tableCell, text, timestamp, tone, yuan,
+} from '/shared.js';
 
-const get = (id) => document.getElementById(id);
 const picker = get('experiment');
+const experimentList = get('experiment-list');
+const experimentWarning = get('experiment-warning');
 const refreshButton = get('refresh');
 const search = get('search');
 const tabs = [...document.querySelectorAll('[role="tab"]')];
-const canvas = get('history');
-const context = canvas.getContext('2d');
-const number = new Intl.NumberFormat('zh-CN');
-const money = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const price = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
-const clock = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-});
-function timestamp(value) {
-  if (!value) return '—';
-  const parts = Object.fromEntries(clock.formatToParts(value).map(({ type, value }) => [type, value]));
-  return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
-}
-const yuan = (cents) => cents == null ? '—' : money.format(cents / 100);
-const count = (value) => value == null ? '—' : number.format(value);
-const signed = (value, format) => `${value > 0 ? '+' : ''}${format(value)}`;
-const percent = (value) => `${(value * 100).toFixed(2)}%`;
-const tone = (value) => value > 0 ? 'gain' : value < 0 ? 'loss' : '';
-const refreshInterval = 3000;
+const plot = createChart('equity');
+const refreshInterval = 500;
+let experiments = [];
+let activeId;
+let listTimer;
+let loadingList = false;
 let selectedTab = 'positions';
 let snapshot = null;
+let liveQuotes = new Map();
 let request = null;
 let timer;
-let chartPoints = [];
-let chartWidth = 0;
-
-function text(id, value) {
-  const element = get(id);
-  if (element.textContent !== value) element.textContent = value;
-}
-
-function status(state, label, message = '') {
-  get('status').dataset.state = state;
-  text('status', label);
-  text('notice', message);
-  get('notice').hidden = !message;
-}
-
-async function api(route, signal) {
-  const response = await fetch(route, { cache: 'no-store', signal });
-  const body = await response.json();
-  if (!response.ok) throw new Error(body.error || '无法获取账本数据。');
-  return body;
-}
+let preferNav = true;
 
 async function refresh() {
   clearTimeout(timer);
-  if (!picker.value || picker.disabled) return;
+  if (!activeId) return;
   request?.abort();
   const current = new AbortController();
   request = current;
   const timeout = setTimeout(() => current.abort(), 6000);
   refreshButton.disabled = true;
   try {
-    const data = await api(`/api/experiments/${encodeURIComponent(picker.value)}/snapshot`, current.signal);
+    const data = await api(`/api/experiments/${encodeURIComponent(activeId)}/snapshot`, current.signal);
     if (request !== current) return;
+    liveQuotes = displayQuotes(data, liveQuotes);
     snapshot = data;
-    if (!data.quote_at || Date.now() - data.quote_at > 60000) {
-      status('stale', data.quote_at ? '行情暂无更新' : '等待行情');
+    const health = experimentStatus(data);
+    if (data.preparation && health.state === 'live') {
+      const late = Date.now() - data.preparation.updated_at > 120000;
+      const waiting = data.preparation.message.includes('等待盘后');
+      const paused = data.preparation.message.includes('模拟交易已暂停');
+      status('stale', paused ? '模拟交易已暂停' : (waiting ? '等待盘后准备' : (late ? '数据准备暂无进展' : '数据准备中')),
+        `${data.preparation.message} · ${health.message} · 最近进展 ${timestamp(data.preparation.updated_at)}`);
     } else {
-      status('live', '数据已连接');
+      status(health.waiting || health.outside ? 'idle' : health.state, health.label, health.message);
     }
     render();
   } catch (error) {
@@ -84,93 +60,299 @@ async function refresh() {
   }
 }
 
-function selectExperiment() {
+function selectExperiment({ selected, query }) {
+  picker.value = selected?.id ?? '';
+  for (const button of experimentList.children) {
+    button.setAttribute('aria-pressed', String(button.value === picker.value));
+  }
+  history.replaceState(null, '', `/${query}`);
+  get('compare-link').href = selected ? `/compare${query}` : '/compare';
+  text('experiment-title', selected ? shortName(selected) : '未找到该实验');
+  get('experiment-title').title = selected?.name ?? '';
+  if (selected && selected.id === activeId) return;
+
+  activeId = selected?.id;
   snapshot = null;
+  liveQuotes.clear();
   search.value = '';
+  if (!selected) {
+    clearTimeout(timer);
+    request?.abort();
+    request = null;
+    refreshButton.disabled = false;
+    status('error', '未找到该实验', '请从「当前实验」选择一个已配置的模拟盘。');
+    render();
+    return;
+  }
   status('loading', '正在连接');
-  text('experiment-title', picker.selectedOptions[0].textContent);
   render();
   refresh();
 }
 
 async function loadExperiments() {
-  clearTimeout(timer);
-  refreshButton.disabled = true;
+  if (loadingList) return;
+  clearTimeout(listTimer);
+  loadingList = true;
+  if (picker.disabled) refreshButton.disabled = true;
   try {
     const entries = await api('/api/experiments', AbortSignal.timeout(6000));
-    picker.replaceChildren(...entries.map(({ id, name }) => new Option(name, id)));
+    const selection = experimentSelection(entries, activeId || new URLSearchParams(location.search).get('experiment'));
+    experimentWarning.hidden = true;
+    if (!experimentsChanged(experiments, entries)) return;
+    experiments = entries;
+    picker.replaceChildren(...entries.map((entry) => new Option(shortName(entry), entry.id)));
     picker.disabled = false;
-    selectExperiment();
-  } catch {
-    status('error', '连接失败', '无法读取实验列表，请确认本地看板服务正在运行。');
-    renderTable();
-    refreshButton.disabled = false;
-    timer = setTimeout(loadExperiments, refreshInterval);
+    experimentList.replaceChildren(...entries.map(({ id, name }) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = id;
+      button.textContent = shortName({ id, name });
+      button.title = name;
+      button.addEventListener('click', () => selectExperiment(experimentSelection(experiments, id)));
+      return button;
+    }));
+    selectExperiment(selection);
+  } catch (error) {
+    if (picker.disabled) {
+      status('error', '连接失败', `无法读取实验列表：${error.message}`);
+      refreshButton.disabled = false;
+    } else {
+      experimentWarning.textContent = `实验列表更新失败，保留上次的列表：${error.message}`;
+      experimentWarning.hidden = false;
+    }
+  } finally {
+    loadingList = false;
+    if (!document.hidden) listTimer = setTimeout(loadExperiments, picker.disabled ? refreshInterval : 5000);
   }
 }
 
+function refreshAll() {
+  loadExperiments();
+  if (!request) refresh();
+}
+
+function renderUniverse(pool, rotation) {
+  get('universe').hidden = !pool;
+  if (!pool) return;
+  const tick = snapshot.tick_status;
+  const coverage = listedCoverage(tick);
+  text('scope', coverage && tick.historical_count ? `${pool.scope} · 固定 ${count(tick.historical_count)} 只历史证券` : pool.scope);
+  text('filters', coverage || pool.filters);
+  get('scope').title = pool.filters;
+  text('allocation', pool.allocation);
+  text('cycle', `${pool.cycle} · ${pool.mode} 模拟撮合`);
+  const sample = poolSample(pool);
+  const daily = pool.mode === '日线';
+  if (daily && !sample && coverage && Number.isSafeInteger(tick.screened_count)) {
+    text('sample-title', `${dateLabel(tick.data_through)} 初筛`);
+    text('sample', `${count(tick.screened_count)} 只`);
+    text('sample-note', '等待首个调仓信号');
+    return;
+  }
+  text('sample-title', rotation ? '上游模型候选' : '最近信号候选');
+  text('sample', sample ? `${count(pool.count)} 只` : daily ? '等待首轮信号' : '未记录候选数');
+  const source = rotation ? `${rotation.model} · ` : '';
+  text('sample-note', sample ? `${source}信号日 ${dateLabel(pool.day)}` :
+    daily ? '完整日线核验后选股' : '按冻结清单筛选');
+}
+
+function renderHistory(history, funding) {
+  const nav = Boolean(funding && preferNav);
+  get('chart-basis').hidden = !funding;
+  get('chart-note').hidden = Boolean(funding);
+  get('nav-chart').setAttribute('aria-pressed', String(nav));
+  get('cash-chart').setAttribute('aria-pressed', String(!nav));
+  text('chart-title', nav ? '单位净值走势' : '账户权益走势');
+  const values = history.map((point) => nav ? point.unit_nav : point.equity / 100);
+  const single = history.length === 1;
+  get('first-point').hidden = !single;
+  get('history').hidden = single;
+  if (single) {
+    text('first-value', nav ? values[0].toFixed(4) : `¥${yuan(history[0].equity)}`);
+    text('first-date', `${dateLabel(history[0].day)} · 首次估值，下一估值日开始绘制曲线`);
+  }
+  plot(history.map((point) => point.day),
+    values.length ? [{ color: '#a8eb77', values }] : [],
+    snapshot ? '等待首次估值' : '等待账本数据', nav);
+}
+
+function renderScaleStudy(study) {
+  const panel = get('scale-study');
+  panel.hidden = !study;
+  if (!study || panel.dataset.stamp === study.updated) return;
+  panel.dataset.stamp = study.updated;
+  const pct = v => (v * 100).toFixed(2) + '%';
+  get('study-bar').value = study.done;
+  text('study-count', study.done + ' / ' + study.target + ' 成员');
+  text('study-eta', study.chosen ? '已选 ' + study.chosen + ' 成员' :
+    (study.eta ? '预计 ' + study.eta + ' 完成训练' : '正在评估'));
+  const s = study.shadow;
+  const pending = study.chosen ? '已锁定 ' + study.chosen + ' 成员，等待独立盘前信号。' :
+    '选型完成后，新模型将独立模拟。';
+  text('study-state', s ? '独立模拟盘 · ' + s.day + ' · 净值 ' + s.nav.toFixed(4) +
+    ' · 持仓 ' + s.held + ' 只' + (s.ready ? ' · 新仓预算 ' + pct(s.action) +
+    ' · 每只上限 ¥' + s.budget.toFixed(0) + ' · 已备信号' : ' · 等待调仓') :
+    '当前账户继续使用原 8 成员。' + pending + '资金分支已训练 ' +
+    study.trained_states.toLocaleString('zh-CN') + ' 个账户状态。');
+  get('study-sizes').replaceChildren(...study.sizes.map(n => {
+    const item = document.createElement('section');
+    const row = study.rows.find(x => x.size === n);
+    const name = document.createElement('strong');
+    name.textContent = n + ' 成员' + (n === study.chosen ? ' · 入选' : '');
+    item.append(name);
+    const values = row ? [
+      '选型 IC  ' + row.selection.toFixed(4), '复核 IC  ' + row.confirmation.toFixed(4),
+      '动态收益  ' + pct(row.net), '最大回撤  ' + pct(row.drawdown),
+      '固定收益  ' + pct(row.fixed), '最大回撤  ' + pct(row.fixed_drawdown),
+    ] : ['等待整组完成'];
+    for (const v of values) {
+      const field = document.createElement('span');
+      field.textContent = v;
+      item.append(field);
+    }
+    return item;
+  }));
+  text('study-note', '进度更新于 ' + study.updated + ' · 模拟实验，不连接券商');
+}
+
 function render() {
+  renderScaleStudy(snapshot?.scale_study);
   const account = snapshot?.account;
   const progress = snapshot?.progress;
   const history = snapshot?.history ?? [];
-  text('timestamps', snapshot
-    ? `模拟交易 · 行情 ${timestamp(snapshot.quote_at)} · 估值快照 ${timestamp(snapshot.nav_at)}`
-    : '模拟交易');
+  const rotation = snapshot?.rotation;
+  renderUniverse(snapshot?.pool, rotation);
+  get('rotation').hidden = !rotation || Boolean(snapshot?.pool);
+  if (rotation) {
+    text('rotation-model', `Transformer · ${rotation.model}`);
+    text('rotation-cycle', `每 ${rotation.sessions} 个交易日同步调仓`);
+    text('rotation-exposure', `${rotation.exposure * 100}% · 最多 ${rotation.max_positions} 只`);
+  }
+  const funding = snapshot?.funding;
+  get('funding').hidden = !funding;
+  if (funding) {
+    const profit = account.equity - funding.principal_cents;
+    text('deposit-date', `最近入金 · ${timestamp(funding.last.timestamp).slice(0, 5)}`);
+    text('deposit-amount', `+¥${yuan(funding.last.amount_cents)}`);
+    text('principal', `¥${yuan(funding.principal_cents)}`);
+    text('profit', `¥${signed(profit, yuan)}`);
+    get('profit').className = tone(profit);
+  }
+  const isDaily = snapshot?.tick_status?.mode === 'daily_bar';
+  const mode = isDaily ? '8 模型集成 · 本地模拟' : '本地模拟';
+  const capital = account?.initial_cash ? ` · 初始 ¥${count(account.initial_cash / 100)}` : '';
+  const caption = snapshot ? [mode + capital, quoteSource(snapshot), `估值 ${timestamp(snapshot.nav_at)}`] : ['本地模拟交易'];
+  const stamps = get('timestamps');
+  if (stamps.dataset.caption !== caption.join('|')) {
+    stamps.dataset.caption = caption.join('|');
+    stamps.replaceChildren(...caption.map((value) => {
+      const segment = document.createElement('span');
+      segment.textContent = value;
+      return segment;
+    }));
+  }
   text('equity', account ? `¥${yuan(account.equity)}` : '—');
   text('market-value', account ? `¥${yuan(account.market_value)}` : '—');
   text('cash', account ? `¥${yuan(account.available_cash)}` : '—');
   text('position-count', snapshot ? `${count(snapshot.positions.length)} 只` : '—');
-  text('position-note', account ? `合计 ${count(account.quantity)} 股` : '当前持仓数量');
-  const prior = history.at(-2)?.equity;
-  const change = account && prior ? account.equity - prior : null;
+  const unit = activeId === 'etf-5000-paper' ? '份' : '股';
+  text('position-note', account ? `合计 ${count(account.quantity)} ${unit}` : '当前持仓数量');
+  const change = dailyReturn(history);
   get('equity-note').className = tone(change);
-  text('equity-note', change == null ? '总资产（含持仓）' : `较前一日快照 ${signed(change / prior, percent)}`);
+  text('equity-note', funding ? `剔除入金后收益 ${signed(funding.unit_nav - 1, percent)}`
+    : change == null ? '总资产（含持仓）' : `较前一日快照 ${signed(change, percent)}`);
+  if (funding) get('equity-note').className = tone(funding.unit_nav - 1);
   text('market-note', account?.equity ? `占权益 ${percent(account.market_value / account.equity)}` : '当前持仓市值');
   get('progress-bar').max = progress?.positive || 1;
   get('progress-bar').value = progress?.covered ?? 0;
   text('coverage', progress ? `${count(progress.covered)} / ${count(progress.positive)}` : '— / —');
-  text('progress-note', progress ? `目标股数一致 ${count(progress.exact)} 只` : '目标持仓覆盖');
+  text('progress-note', progress ? `计划持有 ${count(progress.positive)} 只 · 数量达标 ${count(progress.exact)} 只` : '目标持仓覆盖');
+  const empty = progress?.positive === 0;
+  get('progress-line').hidden = empty;
+  get('progress-empty').hidden = !empty;
+  if (empty) {
+    text('progress-note', snapshot.plan_day ? `计划 ${dateLabel(snapshot.plan_day)}` : '暂无调仓计划');
+    text('progress-empty', progress.to_exit ? '当前目标为空仓，等待退出持仓' :
+      snapshot.tick_status?.pending_signal_day ? '收盘信号已冻结，等待下一交易日核算' : '暂无建仓目标');
+  }
   text('missing', progress ? `${count(progress.positive - progress.covered)} 只` : '—');
   text('exits', progress ? `${count(progress.to_exit)} 只` : '—');
   const day = snapshot?.day;
   text('filled-label', day ? `${day.slice(4, 6)}-${day.slice(6, 8)} 成交` : '当日成交');
-  text('filled', progress ? `${count(progress.filled_quantity)} 股` : '—');
-  renderChart();
+  text('filled', progress ? `${count(progress.filled_quantity)} ${unit}` : '—');
+  renderHistory(history, funding);
   renderTable();
 }
 
 const statuses = { OPEN: '待成交', PARTIAL: '部分成交', FILLED: '已成交', CANCELLED: '已撤单' };
 const columns = {
-  positions: ['股票代码', '持仓股数', '目标股数', '最新价', '市值（元）', '浮动盈亏（元）', '盈亏比例'],
-  targets: ['股票代码', '目标股数', '持仓股数', '剩余差额', '最新价', '状态'],
-  orders: ['股票代码', '方向', '委托股数', '成交股数', '剩余股数', '限价', '成交额（元）', '状态', '委托时间'],
+  positions: ['股票代码', '名称', '行业', '持仓股数', '目标股数', '持仓成本', '实时股价', '市值（元）', '浮动盈亏（元）', '盈亏比例'],
+  targets: ['股票代码', '名称', '行业', '目标股数', '持仓股数', '持仓成本', '实时股价', '剩余差额', '状态'],
+  orders: ['股票代码', '名称', '行业', '方向', '委托股数', '成交股数', '剩余股数', '限价', '成交额（元）', '状态', '委托时间'],
 };
 
-function cellsFor(row) {
+function quoteCell(row, live, now) {
+  const details = quoteDetails(row, live, live ? snapshot.max_quote_age_ms : Infinity, now);
+  if (!live && row.quote_at) details.note = timestamp(row.quote_at).slice(0, 5);
+  const cell = document.createElement('span');
+  cell.className = 'quote-cell';
+  cell.title = details.title;
+  const note = document.createElement('small');
+  if (details.warning) note.className = 'quote-warning';
+  note.textContent = details.note;
+  cell.append(details.value, note);
+  return cell;
+}
+
+function costCell(row) {
+  const details = costDetails(row);
+  const cell = document.createElement('span');
+  cell.className = 'quote-cell';
+  cell.title = activeId === 'etf-5000-paper' ? details.title.replace(' 股', ' 份') : details.title;
+  const note = document.createElement('small');
+  note.textContent = activeId === 'etf-5000-paper' ? details.note.replace('每股', '每份') : details.note;
+  cell.append(details.value, note);
+  return cell;
+}
+
+function cellsFor(row, now) {
   if (selectedTab === 'orders') {
     const filled = row.quantity - row.remaining;
     const label = row.status === 'CANCELLED' && filled > 0 ? '部分成交后撤单' : (statuses[row.status] ?? row.status);
     const side = row.side === 'BUY' ? '买入' : row.side === 'SELL' ? '卖出' : row.side;
-    return [row.symbol, side, count(row.quantity), count(filled), count(row.remaining),
+    return [row.symbol, row.name ?? '—', row.industry ?? '—', side, count(row.quantity), count(filled), count(row.remaining),
       price.format(row.limit / 1000), yuan(row.turnover), label, timestamp(row.created)];
   }
-  const last = row.price == null ? '—' : price.format(row.price / 1000);
+  const cost = costCell(row);
+  const live = snapshot.tick_status?.mode === 'daily_bar' ? quoteCell(row, false, now)
+    : quoteCell(liveQuotes.get(row.symbol) ?? row, true, now);
   if (selectedTab === 'targets') {
     const difference = row.target - row.quantity;
     const label = row.target === 0 ? (row.quantity ? '待清仓' : '目标为零')
       : difference === 0 ? '已达目标' : !row.quantity ? '尚未持有' : difference > 0 ? '低于目标' : '高于目标';
-    return [row.symbol, count(row.target), count(row.quantity), signed(difference, count), last, label];
+    return [row.symbol, row.name ?? '—', row.industry ?? '—', count(row.target), count(row.quantity), cost, live, signed(difference, count), label];
   }
-  return [row.symbol, count(row.quantity), count(row.target), last, yuan(row.value),
+  return [row.symbol, row.name ?? '—', row.industry ?? '—', count(row.quantity), count(row.target), cost, live, yuan(row.value),
     row.pnl == null ? '—' : signed(row.pnl, yuan), row.pnl_pct == null ? '—' : signed(row.pnl_pct, percent)];
 }
 
 function renderTable() {
-  const headers = columns[selectedTab];
+  const daily = snapshot?.tick_status?.mode === 'daily_bar';
+  const headers = columns[selectedTab].map((label) => activeId === 'etf-5000-paper'
+    ? label.replace('股票代码', '基金代码').replace('股数', '份数').replace('股价', '价格')
+    : daily ? label.replace('实时股价', '日线估值价') : label);
   const source = snapshot?.[selectedTab] ?? [];
-  const keyword = search.value.trim().toUpperCase();
-  const rows = source.filter((row) => row.symbol.toUpperCase().includes(keyword));
-  for (const tab of tabs) tab.querySelector('span').textContent = count(snapshot?.[tab.dataset.tab].length);
+  get('quote-note').hidden = !source.length || selectedTab === 'orders';
+  text('plan-date', snapshot?.plan_day ? `目标取自 ${dateLabel(snapshot.plan_day)} 的计划` : '');
+  text('quote-source', daily ? '按账本日线价格估值，复权调整可能产生小数股。'
+    : '实时价格来自 QMT，市值和盈亏按模拟账本估值。');
+  const keyword = search.value.trim();
+  const rows = source.filter((row) => matchesSecurity(row, keyword));
+  for (const tab of tabs) {
+    const n = snapshot?.[tab.dataset.tab].length;
+    const zero = tab.dataset.tab === 'targets' && n ? n - snapshot.progress.positive : 0;
+    tab.querySelector('span').textContent = zero ? `${count(snapshot.progress.positive)} + ${count(zero)} 零目标` : count(n);
+  }
   const heading = document.createElement('tr');
   heading.setAttribute('role', 'row');
   for (const label of headers) {
@@ -182,23 +364,14 @@ function renderTable() {
   }
   get('table-head').replaceChildren(heading);
   const fragment = document.createDocumentFragment();
+  const now = Date.now();
   for (const row of rows) {
     const tr = document.createElement('tr');
     tr.setAttribute('role', 'row');
-    cellsFor(row).forEach((value, index) => {
-      const td = document.createElement('td');
-      td.setAttribute('role', 'cell');
-      if (index > 0) {
-        const label = document.createElement('span');
-        label.className = 'cell-label';
-        label.setAttribute('aria-hidden', 'true');
-        label.textContent = headers[index];
-        td.append(label);
-      }
-      td.append(value);
-      if (selectedTab === 'positions' && index >= 5) td.className = tone(row.pnl);
-      if (selectedTab === 'orders' && index === 1) td.className = row.side === 'BUY' ? 'gain' : 'loss';
-      if (index === 3 && selectedTab === 'positions' && row.quote_at) td.title = timestamp(row.quote_at);
+    cellsFor(row, now).forEach((value, index) => {
+      const td = tableCell(value, index > 0 ? headers[index] : null);
+      if (selectedTab === 'positions' && index >= headers.length - 2) td.className = tone(row.pnl);
+      if (selectedTab === 'orders' && headers[index] === '方向') td.className = row.side === 'BUY' ? 'gain' : 'loss';
       tr.append(td);
     });
     fragment.append(tr);
@@ -210,90 +383,13 @@ function renderTable() {
     cell.setAttribute('role', 'cell');
     cell.className = 'empty';
     cell.colSpan = headers.length;
-    cell.textContent = !snapshot ? '暂无账本数据' : keyword ? '没有匹配的股票代码' : '暂无记录';
+    cell.textContent = !snapshot ? '暂无账本数据' : keyword ? '没有匹配的代码、名称或行业'
+      : { positions: '当前空仓', targets: '暂无调仓目标', orders: '当日暂无委托' }[selectedTab];
     tr.append(cell);
     fragment.append(tr);
   }
   get('table-body').replaceChildren(fragment);
   text('table-count', keyword ? `匹配 ${count(rows.length)} / ${count(source.length)} 条` : `共 ${count(source.length)} 条`);
-}
-
-function renderChart() {
-  if (!context) return;
-  const points = snapshot?.history ?? [];
-  get('chart-empty').hidden = points.length > 0;
-  get('chart-tooltip').hidden = true;
-  const { width, height } = canvas.getBoundingClientRect();
-  const ratio = window.devicePixelRatio || 1;
-  canvas.width = Math.round(width * ratio);
-  canvas.height = Math.round(height * ratio);
-  context.setTransform(ratio, 0, 0, ratio, 0, 0);
-  chartPoints = [];
-  if (!points.length || width < 100 || !height) return;
-
-  const values = points.map((point) => point.equity / 100);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const padding = Math.max((max - min) * .16, 1);
-  const low = min - padding;
-  const high = max + padding;
-  context.font = '12px Inter, "Segoe UI", sans-serif';
-  const right = width - 12;
-  const left = Math.max(context.measureText(number.format(Math.round(high))).width,
-    context.measureText(number.format(Math.round(low))).width) + 12;
-  const top = 12;
-  const bottom = height - 25;
-  for (let index = 0; index < 4; index++) {
-    const portion = index / 3;
-    const y = top + portion * (bottom - top);
-    context.fillStyle = '#a9bdb0';
-    context.textAlign = 'left';
-    context.textBaseline = 'middle';
-    context.fillText(number.format(Math.round(high - portion * (high - low))), 0, y);
-    context.beginPath();
-    context.moveTo(left, y);
-    context.lineTo(right, y);
-    context.strokeStyle = '#2a4439';
-    context.stroke();
-  }
-  const dayLabel = (day) => `${day.slice(4, 6)}-${day.slice(6, 8)}`;
-  const coordinates = points.map((point, index) => ({
-    ...point,
-    x: points.length === 1 ? (left + right) / 2 : left + index * (right - left) / (points.length - 1),
-    y: top + (high - values[index]) * (bottom - top) / (high - low),
-  }));
-  const first = coordinates[0];
-  const last = coordinates.at(-1);
-  context.textAlign = points.length === 1 ? 'center' : 'left';
-  context.fillText(dayLabel(first.day), first.x, bottom + 15);
-  if (first !== last) {
-    context.textAlign = 'right';
-    context.fillText(dayLabel(last.day), last.x, bottom + 15);
-  }
-  const path = new Path2D();
-  path.moveTo(first.x, first.y);
-  for (const point of coordinates.slice(1)) path.lineTo(point.x, point.y);
-  const area = new Path2D(path);
-  area.lineTo(last.x, bottom);
-  area.lineTo(first.x, bottom);
-  area.closePath();
-  const fill = context.createLinearGradient(0, top, 0, bottom);
-  fill.addColorStop(0, '#a8eb7740');
-  fill.addColorStop(1, '#a8eb7708');
-  context.fillStyle = fill;
-  context.fill(area);
-  context.strokeStyle = '#a8eb77';
-  context.lineWidth = 2.5;
-  context.stroke(path);
-  context.fillStyle = '#a8eb77';
-  for (const point of (coordinates.length <= 12 ? coordinates : [last])) {
-    context.beginPath();
-    context.arc(point.x, point.y, 3.5, 0, Math.PI * 2);
-    context.fill();
-  }
-  canvas.setAttribute('aria-label', `账户权益走势，最近估值 ${yuan(last.equity)} 元`);
-  chartPoints = coordinates;
-  chartWidth = width;
 }
 
 function selectTab(tab) {
@@ -306,17 +402,14 @@ function selectTab(tab) {
   renderTable();
 }
 
-new ResizeObserver(renderChart).observe(canvas);
-canvas.addEventListener('pointermove', (event) => {
-  if (!chartPoints.length) return;
-  const x = event.offsetX * chartWidth / canvas.clientWidth;
-  const nearest = chartPoints.reduce((best, point) => Math.abs(point.x - x) < Math.abs(best.x - x) ? point : best);
-  text('chart-tooltip', `${nearest.day.slice(4, 6)}-${nearest.day.slice(6, 8)} · ¥${yuan(nearest.equity)}`);
-  get('chart-tooltip').hidden = false;
-});
-canvas.addEventListener('pointerleave', () => { get('chart-tooltip').hidden = true; });
-picker.addEventListener('change', selectExperiment);
-refreshButton.addEventListener('click', () => picker.disabled ? loadExperiments() : refresh());
+picker.addEventListener('change', () => selectExperiment(experimentSelection(experiments, picker.value)));
+refreshButton.addEventListener('click', refreshAll);
+for (const id of ['nav-chart', 'cash-chart']) {
+  get(id).addEventListener('click', () => {
+    preferNav = id === 'nav-chart';
+    renderHistory(snapshot?.history ?? [], snapshot?.funding);
+  });
+}
 search.addEventListener('input', renderTable);
 for (const [index, tab] of tabs.entries()) {
   tab.addEventListener('click', () => selectTab(tab));
@@ -330,7 +423,8 @@ for (const [index, tab] of tabs.entries()) {
   });
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !request && !picker.disabled) refresh();
+  if (document.hidden) clearTimeout(listTimer);
+  else refreshAll();
 });
 render();
 loadExperiments();

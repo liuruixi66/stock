@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>全A Transformer v2 泛化改进报告</title><style>body{font-family:Segoe UI,Microsoft YaHei,Arial,sans-serif;max-width:1180px;margin:36px auto;padding:0 26px;color:#1f2933;line-height:1.68}h1{color:#102a43;border-bottom:3px solid #2b6cb0;padding-bottom:12px}h2{color:#1a4f8b;margin-top:38px;border-bottom:1px solid #d9e2ec;padding-bottom:5px}h3{color:#2c5282}table{border-collapse:collapse;width:100%;margin:16px 0;font-size:14px}th,td{border:1px solid #cbd5e0;padding:8px 10px;text-align:left;vertical-align:top}th{background:#edf2f7;color:#1a365d}tr:nth-child(even) td{background:#f8fafc}code{font-family:Consolas,monospace;background:#f1f5f9;padding:2px 5px;border-radius:4px}pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:6px;overflow:auto}figure{margin:20px 0;text-align:center}img{max-width:100%;border:1px solid #e2e8f0;border-radius:6px}figcaption{color:#52606d;font-size:14px;margin-top:6px}ul{padding-left:24px}strong{color:#102a43}</style></head><body><h1>全A股 Transformer v2 泛化改进报告</h1>
+<p><strong>实验日期：2026-12-30（Asia/Shanghai）｜数据集：全A 5,880只×50因子×60交易日｜范围：仅改造全A Transformer，旧模型和v1全部保留。</strong></p>
+<h2>摘要</h2>
+<ul>
+<li>按预注册规则完成5个候选的仅验证集调参：选择 <strong>compact_reg（小容量增强正则）</strong>，其验证集平均日RankIC为 <strong>11.79%</strong>，高于v1冻结基线的 <strong>7.75%</strong>。验证集Top20相对全池均值超额为 1.94%。</li>
+<li>使用3个新随机种子从头训练，最优轮次分别为 2, 3, 3，留出期平均日RankIC为 <strong>11.51%, 10.95%, 10.85%</strong>（均值 11.11%）；v1单种子为 8.50%。其中 3/3 个种子高于v1。</li>
+<li>留出期Top20相对全池均值超额：v1为 2.06%；v2三种子分别为 0.78%, 1.07%, 0.64%，均值 0.83%。平均头部分选超额低于v1，说明整体排序IC的提升没有同步转化为Top20超额改善，必须结合独立回测判断。</li>
+<li>独立账本历史回测：v2三seed集成主档（10万元/Top12）扣费总收益 <strong>+20.35%</strong>、年化 7.04%、Sharpe 0.378、最大回撤 -41.90%；v1单种子主档为 +100.15%、Sharpe 0.937、最大回撤 -33.43%，全A等权理想零成本基准为 +30.16%。</li>
+<li>成本压力下，v2集成3×滑点总收益为 <strong>+15.81%</strong>、Sharpe 0.331；v1单种子3×滑点为 +92.61%、Sharpe 0.890。<strong>历史复测结果不能外推为未来收益。</strong></li>
+</ul>
+<h2>1. 问题与目标</h2>
+<p>Transformer v1在主回测中取得 +100.15% 总收益，但该结果仅来自单随机种子；训练最多允许30轮，v1实际运行 7 轮，训练损失下降而验证集RankIC从第1轮峰值 7.75% 回落，早停按验证集恢复第 1 轮权重。因此v1的单次表现不能证明配置具有稳定泛化能力。</p>
+<p>本次目标是在<strong>不看留出集调参</strong>的前提下，用验证集比较一组预先写明的学习率、模型容量和正则化配置，选出较优配置后再用3个全新随机种子从头训练，报告逐种子留出指标、集成独立回测与成本敏感性。v1模型、指标与文件均未覆盖。</p>
+<h2>2. 预注册协议与防泄漏边界</h2>
+<ul>
+<li><strong>冻结数据与切分</strong>：沿用v1只读缓存（5880只×5060交易日×50因子float16）；训练603,341个样本-日期对，验证460,096个、142个周度成熟信号，留出597,215个、133个成熟信号；目标为20日累计简单收益的20个逐日值，损失为MSE。训练与验证日期范围及样本索引和前版一致，未改动标签、样本或数据划分。</li>
+<li><strong>固定训练设置</strong>：AdamW，batch size 256，bf16自动混合精度前反向（权重和优化器用fp32），梯度裁剪1.0；每轮遍历全部训练周度样本；<code>ReduceLROnPlateau(mode=max, factor=0.5, patience=2, min_lr=1e-5)</code> 监测验证集平均日Spearman RankIC；早停耐心6轮、最小改善量0.0005，按训练期验证RankIC保存并恢复最佳权重；最多30轮。</li>
+<li><strong>调参只允许验证集</strong>：5个候选各用1个调参种子20261230训练。tune阶段的产物检查确认 <code>validation_only=True</code>、<code>holdout_loaded=False</code>，且metrics中不存在留出指标字段；选优脚本只排序各候选验证集 <code>validation_summary.rank_ic_mean</code>，平手时以最佳轮次验证MSE较低者优先，并核对协议SHA、最佳checkpoint与训练历史。选择结果在查看v2留出指标前写入 <code>selection.json</code>。</li>
+<li><strong>最终重训</strong>：锁定 <code>protocol_final.json</code>，三个预注册新种子为 20261231, 20270101, 20270102；每个种子独立随机初始化并从头训练。最终集成定义为：每个日期对每个种子的全A预测做横截面z-score（总体标准差），再对三个种子等权平均；仅当三个种子某格均为NaN时保留NaN。</li>
+<li><strong>评估口径</strong>：在周度信号上对下一交易日可交易全A证券计算日横截面Spearman排序相关；Top20超额为预测前20只在未来20日相对全池等权收益的差值，仅作排序诊断。回测与v1共用独立全A账本引擎及校验函数。</li>
+</ul>
+<p>&gt; 重要声明：2024–2026留出期在此前v1和其他模型中已经被查看，本次最终留出并非全新未来样本；5选1的验证选优也带来选择乐观偏差。v2报告只提供历史可复核证据，不是未来收益保证。</p>
+<h2>3. 验证集调参结果（2021–2023，142个周度信号）</h2>
+<table><thead><tr><th>排名</th><th>候选</th><th>含义</th><th>验证RankIC</th><th>Top20相对池均值超额</th><th>最佳轮/运行轮</th><th>可训练参数</th></tr></thead><tbody>
+<tr><td>1</td><td><code>compact_reg</code></td><td>小容量增强正则</td><td>11.79%</td><td>1.94%</td><td>3 / 9</td><td>3,974,676</td></tr>
+<tr><td>2</td><td><code>mid_reg</code></td><td>中等容量增强正则</td><td>11.72%</td><td>1.90%</td><td>2 / 8</td><td>8,911,124</td></tr>
+<tr><td>3</td><td><code>compact</code></td><td>小容量</td><td>11.66%</td><td>1.78%</td><td>1 / 7</td><td>3,974,676</td></tr>
+<tr><td>4</td><td><code>regularized</code></td><td>原架构增强正则</td><td>11.22%</td><td>1.84%</td><td>1 / 7</td><td>22,118,420</td></tr>
+<tr><td>5</td><td><code>lr_low</code></td><td>低学习率</td><td>10.92%</td><td>1.54%</td><td>1 / 7</td><td>22,118,420</td></tr>
+<tr><td>6</td><td><code>baseline_reference</code></td><td>v1 基线（冻结参考）</td><td>7.75%</td><td>1.51%</td><td>1 / 7</td><td>22,118,420</td></tr>
+</tbody></table>
+<p>各候选配置（d_model/head数/层数/前馈维度；dropout；初始学习率；weight decay）：</p>
+<ul>
+<li><code>lr_low</code>：d_model=512，nhead=8，layers=6，dim_feedforward=2048，dropout=0.1，lr=3e-05，weight_decay=0.01。</li>
+<li><code>regularized</code>：d_model=512，nhead=8，layers=6，dim_feedforward=2048，dropout=0.2，lr=5e-05，weight_decay=0.05。</li>
+<li><code>compact</code>：d_model=256，nhead=4，layers=4，dim_feedforward=1024，dropout=0.1，lr=0.0001，weight_decay=0.01。</li>
+<li><code>compact_reg</code>：d_model=256，nhead=4，layers=4，dim_feedforward=1024，dropout=0.25，lr=5e-05，weight_decay=0.05。</li>
+<li><code>mid_reg</code>：d_model=384，nhead=6，layers=4，dim_feedforward=1536，dropout=0.2，lr=5e-05，weight_decay=0.03。</li>
+<li><code>baseline_reference</code>：d_model=512，nhead=8，layers=6，dim_feedforward=2048，dropout=0.1，lr=0.0001，weight_decay=0.01。</li>
+</ul>
+<figure><img src="tuning_val_ic.png" alt="验证集调参：按验证集RankIC排序"><figcaption>验证集调参：按验证集RankIC排序</figcaption></figure>
+<p>按预注册规则选中 <strong>compact_reg（小容量增强正则）</strong>。它比v1冻结基线的验证RankIC高 <strong>4.04个百分点</strong>。但验证集同时用于早停和学习率调度，而且同一验证集上比较了5个候选和一个历史基线，因此该数值包含挑选乐观性，不能当作无偏留出表现。</p>
+<p>选中配置的3个最终种子中，最优轮为 2, 3, 3，运行轮数为 8, 9, 9（均在同一次训练内按验证集早停，未使用留出选轮）。</p>
+<h2>4. 最终三种子：验证与留出排序评估</h2>
+<table><thead><tr><th>模型/随机种子</th><th>最佳轮/运行轮</th><th>验证RankIC</th><th>留出RankIC</th><th>留出Top20超额</th><th>留出候选数均值</th></tr></thead><tbody>
+<tr><td>v1 单种子 20261230（参考）</td><td>1 / 7</td><td>7.75%</td><td>8.50%</td><td>2.06%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20261231</td><td>2 / 8</td><td>12.49%</td><td>11.51%</td><td>0.78%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20270101</td><td>3 / 9</td><td>12.09%</td><td>10.95%</td><td>1.07%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20270102</td><td>3 / 9</td><td>12.09%</td><td>10.85%</td><td>0.64%</td><td>4490.3</td></tr>
+<tr><td><strong>v2 三种子均值（不是集成IC）</strong></td><td>—</td><td>—</td><td><strong>11.11%</strong></td><td><strong>0.83%</strong></td><td>—</td></tr>
+</tbody></table>
+<figure><img src="final_holdout_rank_ic.png" alt="留出期多种子 RankIC 对比"><figcaption>留出期多种子 RankIC 对比</figcaption></figure>
+<p>v2三个种子的留出RankIC标准差为 0.29个百分点，极差为 0.66个百分点。三个种子均高于v1单种子，说明在当前留出窗口内提升不只依赖某一个初始化。</p>
+<h2>5. 独立账本历史回测（2024-01-02 至 2026-11-04）</h2>
+<p>回测使用全A可执行面板与独立账本引擎；主档初始资金10万元、最多12只、单只上限20%；费率假设为佣金0.015%（最低5元）、卖出印花税0.1%、基准滑点0.1%、单日成交额参与率上限1%。3×滑点压力保持其他参数不变、滑点升至0.3%。另测1万元/Top5、20万元/Top20集成敏感性。每个策略均保存逐日净值与订单，并用独立账本校验函数重放检查现金、持仓、费用与收益，<strong>v2共7个策略全部通过</strong>。</p>
+<table><thead><tr><th>策略</th><th>总收益</th><th>年化收益</th><th>Sharpe(0rf)</th><th>最大回撤</th><th>订单数</th><th>独立校验</th></tr></thead><tbody>
+<tr><td><strong>v2 三种子集成主档（100k/Top12）</strong></td><td>+20.35%</td><td>+7.04%</td><td>0.378</td><td>-41.90%</td><td>200</td><td>通过</td></tr>
+<tr><td>v2 三种子集成压力（3×滑点）</td><td>+15.81%</td><td>+5.54%</td><td>0.331</td><td>-42.04%</td><td>200</td><td>通过</td></tr>
+<tr><td>v2 三种子集成敏感性（10k/Top5）</td><td>+19.90%</td><td>+6.89%</td><td>0.377</td><td>-38.89%</td><td>91</td><td>通过</td></tr>
+<tr><td>v2 三种子集成敏感性（200k/Top20）</td><td>+24.89%</td><td>+8.51%</td><td>0.425</td><td>-42.91%</td><td>354</td><td>通过</td></tr>
+<tr><td>v2 单种子 20261231 主档（100k/Top12）</td><td>+66.62%</td><td>+20.63%</td><td>0.809</td><td>-37.28%</td><td>262</td><td>通过</td></tr>
+<tr><td>v2 单种子 20270101 主档（100k/Top12）</td><td>+6.31%</td><td>+2.27%</td><td>0.227</td><td>-43.91%</td><td>224</td><td>通过</td></tr>
+<tr><td>v2 单种子 20270102 主档（100k/Top12）</td><td>+16.79%</td><td>+5.87%</td><td>0.342</td><td>-42.22%</td><td>218</td><td>通过</td></tr>
+<tr><td>v1 单种子主档（参考）</td><td>+100.15%</td><td>+29.03%</td><td>0.937</td><td>-33.43%</td><td>374</td><td>通过</td></tr>
+<tr><td>v1 单种子3×滑点（参考）</td><td>+92.61%</td><td>+27.23%</td><td>0.890</td><td>-33.73%</td><td>374</td><td>通过</td></tr>
+<tr><td>全A等权零成本理想基准（非可交易）</td><td>+30.16%</td><td>+10.17%</td><td>0.484</td><td>-29.75%</td><td>0</td><td>非交易基准</td></tr>
+</tbody></table>
+<figure><img src="backtest_curve.png" alt="历史净值对比：v2集成、成本压力、v1与全A等权基准"><figcaption>历史净值对比：v2集成、成本压力、v1与全A等权基准</figcaption></figure>
+<p>主档扣费总收益较v1参考变化 -79.80个百分点，Sharpe变化 -0.559，最大回撤变化 -8.47个百分点。较全A等权理想基准（不计成本）主档总收益超额 -9.81个百分点。v2三个单种子主档总收益分别为 +66.62%, +6.31%, +16.79%，显示种子离散程度；集成按规则合并三份独立预测，不挑选表现最好的单种子。</p>
+<h2>6. 综合判断与局限</h2>
+<ul>
+<li>在本次预先定义的协议下，调参只使用验证集，选择的 compact_reg 在验证集上相对v1基线提升 4.04个百分点；最终三种子留出RankIC均值 11.11%，较v1 8.50% 变化 +2.61个百分点。但三种子Top20相对全池均值超额平均 0.83%，较v1的 2.06% 变化 -1.23个百分点；整体排序IC提升并未同步体现在Top20头部超额上，不应把RankIC改善单独表述为选股收益全面提升。</li>
+<li>独立历史回测中，v2集成主档总收益 +20.35%、Sharpe 0.378、最大回撤 -41.90%；3×滑点下总收益仍为 +15.81%。</li>
+<li>改进并非在所有指标上一致：应同时参考逐种子留出排序、主档与压力回测，不能只挑选最好看的单点；目前证据不足以声称v2全面或稳健优于v1，更不应外推为未来收益保证。</li>
+<li><strong>继承的样本和数据限制</strong>：全A约5880只，ST风险警示主要以约5%涨跌停价代理，20%/30%涨跌幅板块与2006–2007早期不可辨；行业为静态快照且部分缺失；统一100股整手近似未覆盖全部科创板/北交所规则。回测只做多、无融资融券，未模拟冲击成本的连续变化、停牌排队和所有极端流动性情形。</li>
+<li><strong>统计与评估限制</strong>：3个种子描述初始化敏感性但并非独立市场样本；2024–2026留出期已被之前实验查看，不是未见未来数据；只改变有限超参数、没有滚动重训与嵌套验证；集成回测是研究原型，不是实盘策略或投资建议。</li>
+</ul>
+<h2>7. 产物与复现入口</h2>
+<ul>
+<li>核心协议与结果：<code>protocol_tuning.json</code>、<code>selection.json</code>、<code>protocol_final.json</code>、<code>tuning/&lt;候选&gt;/seed_20261230/metrics.json</code>、<code>runs/seed_*/metrics.json</code>。</li>
+<li>独立回测：<code>backtest/summary.json</code>、<code>backtest/nav/*.csv</code>、<code>backtest/orders/*.csv</code>；图表 <code>tuning_val_ic.png</code>、<code>final_holdout_rank_ic.png</code>、<code>backtest_curve.png</code>；本报告 <code>Transformer_v2泛化改进报告_20261230.md</code> / <code>.html</code>；完整性清单 <code>report_manifest.json</code>。</li>
+<li>代码：<code>train_transformer_v2.py</code>（复用v1只读缓存与评估函数）、<code>select_v2_config.py</code>（只读验证选优）、<code>build_v2_protocols.py</code>、<code>backtest_v2.py</code>、<code>run_job.py</code>、<code>make_v2_report.py</code>。运行环境 <code>E:\量化\stock\.venv312\python.exe</code>（Python 3.12、torch 2.9.1+cu128、2×RTX 4080 SUPER 16GB）。</li>
+<li>v1原目录 <code>../transformer</code> 保持未改；其余全A模型统一报告位于 <code>../全A模型重建报告_20261230.md</code>。</li>
+</ul></body></html>

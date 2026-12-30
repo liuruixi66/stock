@@ -150,3 +150,16 @@ dist/
 # Local realtime paper ledger, journals, and OS writer lock (never broker state).
 /backend/paper_trading/local_paper_data/
 !/backend/paper_trading/requirements-local-paper.txt
+# Large local experiment artifacts / temporary files
+.tmp_*
+.acl-recovery-*/
+*.pt
+*.pth
+*.pkl
+*.npy
+*.npz
+*.parquet
+*.sqlite3
+实验数据/研究项目/*/data/
+实验数据/研究项目/*/runs/
+实验数据/研究项目/*/runs_smoke/

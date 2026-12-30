@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>策略对比 · 量化实验台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/compare.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar panel">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">↗</span>
+        <div><strong>量化实验台</strong><small>PAPER TRADING</small></div>
+      </div>
+      <nav class="page-nav" aria-label="页面导航">
+        <a href="/" id="overview-link">模拟盘</a>
+        <a href="/compare" aria-current="page">策略对比</a>
+      </nav>
+      <div class="connection">
+        <span id="status" class="status" role="status" data-state="loading">正在连接</span>
+        <button id="refresh" type="button" class="refresh" aria-label="立即刷新" title="立即刷新">⟳</button>
+      </div>
+    </header>
+
+    <main class="comparison">
+      <div class="overview">
+        <div>
+          <h1>策略对比</h1>
+          <p id="selection">正在读取模拟账本…</p>
+        </div>
+        <div class="basis" role="group" aria-label="对比区间">
+          <button type="button" id="common" aria-pressed="true">共同估值日</button>
+          <button type="button" id="individual" aria-pressed="false">各自起点</button>
+        </div>
+      </div>
+      <p id="notice" class="notice" role="status" hidden></p>
+
+      <section class="chart panel" aria-labelledby="chart-title">
+        <div class="section-title">
+          <h2 id="chart-title">区间收益率走势</h2>
+          <span id="range"></span>
+          <button type="button" id="toggle-all" disabled>全选</button>
+        </div>
+        <div id="strategies" role="group" aria-label="选择策略"></div>
+        <div class="benchmark-bar">
+          <span>指数基准</span>
+          <div id="benchmarks" role="group" aria-label="选择指数基准"></div>
+          <span id="benchmark-source">正在读取 QMT 指数…</span>
+        </div>
+        <p id="benchmark-warning" role="status" hidden></p>
+        <div class="chart-body">
+          <canvas id="history" role="img" aria-label="策略区间收益率走势"></canvas>
+          <span id="chart-empty">等待账本数据</span>
+          <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+        </div>
+        <p id="basis-note" class="basis-note"></p>
+      </section>
+
+      <section class="data panel" aria-labelledby="comparison-title">
+        <div class="section-title"><h2 id="comparison-title">策略明细</h2><span>点击策略名称查看模拟盘</span></div>
+        <table role="table">
+          <thead role="rowgroup">
+            <tr role="row" id="comparison-head">
+              <th scope="col">策略 / 投资范围 / 最近估值</th>
+              <th scope="col">区间收益率</th>
+              <th scope="col">最大回撤</th>
+              <th scope="col">累计收益率</th>
+              <th scope="col">累计投入（元）</th>
+              <th scope="col">当前权益（元）</th>
+              <th scope="col">仓位</th>
+              <th scope="col">持仓数</th>
+            </tr>
+          </thead>
+          <tbody id="table-body" role="rowgroup"></tbody>
+        </table>
+        <div class="table-foot">
+          <span>超额收益（pp，百分点）= 策略区间收益率 − 同起止日指数收益率。收益率与最大回撤按单位净值计算，已剔除追加本金的影响。累计投入含初始资金。</span>
+          <span>每 5 秒刷新</span>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

@@ -203,6 +203,12 @@ def choose_targets(scores: Mapping[str, float], old: set[str], top_n: int = TOP_
     return chosen
 
 
+def per_name_budget(equity_cents: int, budget_bps: int, count: int,
+                    maximum_position_bps: int = MAX_POSITION_BPS) -> int:
+    return min(equity_cents * budget_bps // 10_000 // count,
+               equity_cents * maximum_position_bps // 10_000)
+
+
 def allocate_shares(
     selected: Sequence[str],
     prices_milli: Mapping[str, int],
@@ -219,7 +225,7 @@ def allocate_shares(
     if count < 1:
         return {symbol: 0 for symbol in selected}
     budget_left = equity_cents * budget_bps // 10_000
-    per_name = min(budget_left // count, equity_cents * maximum_position_bps // 10_000)
+    per_name = per_name_budget(equity_cents, budget_bps, count, maximum_position_bps)
     result = {}
     for symbol in selected:
         price = prices_milli.get(symbol, 0)

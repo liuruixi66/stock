@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from paper_trading import k9_factor_paper as strategy
+from paper_trading.k9_factor_paper import per_name_budget
 from paper_trading.internal_feed import MarketNotReady
 from paper_trading.local_paper import (
     CHINA,
@@ -60,7 +61,7 @@ def create_model(capital_cny: int, child_order_notional_cny: int = 50_000) -> Mo
         volume_unit=100,
         commission_bps=1.5,
         minimum_fee_cents=500,
-        sell_tax_bps=10,
+        sell_tax_bps=5,
         slippage_bps=10,
         participation_bps=100,
         depth_bps=1000,
@@ -90,8 +91,8 @@ def load_model(path: Path) -> Model:
     return Model(**model_data)
 
 
-def migrate_commission(path: Path) -> None:
-    """Upgrade the old K9 rate while the caller holds the ledger writer lock."""
+def migrate_commission(path: Path, expected_strategy=None) -> None:
+    """Upgrade K9 fees atomically while the caller holds the ledger writer lock."""
     if not path.is_file():
         raise FileNotFoundError('K9 ledger is not initialized: ' + str(path))
     with closing(sqlite3.connect(path)) as db:
@@ -101,29 +102,48 @@ def migrate_commission(path: Path) -> None:
             raise FileNotFoundError('K9 ledger is not initialized')
         state = json.loads(row[0])
         settings = state['settings']
-        if settings['model']['commission_bps'] != 2:
+        if expected_strategy is not None and settings['strategy'] != expected_strategy:
+            raise ValueError('Unexpected strategy; fees were not changed')
+        model = settings['model']
+        old_commission = model['commission_bps']
+        old_tax = model.get('sell_tax_bps', 0)
+        if old_commission not in (1.5, 2) or old_tax not in (0, 5, 10):
+            raise RuntimeError('Unexpected K9 fee settings; reconcile before migration')
+        if model['minimum_fee_cents'] != 500:
+            raise RuntimeError('Unexpected K9 minimum fee; reconcile before migration')
+        if state['fingerprint'] != hashlib.sha256(encode(settings).encode()).hexdigest():
+            raise RuntimeError('K9 ledger settings fingerprint mismatch')
+        if old_commission == 1.5 and old_tax == 5:
             db.commit()
             return
         if any(o['status'] in ('OPEN', 'PARTIAL') for o in state['orders']):
-            raise RuntimeError('Cannot change commission while orders are open')
-        settings['model']['commission_bps'] = 1.5
+            raise RuntimeError('Cannot change fees while orders are open')
+        model['commission_bps'] = 1.5
+        model['sell_tax_bps'] = 5
         state['fingerprint'] = hashlib.sha256(encode(settings).encode()).hexdigest()
         db.execute('UPDATE state SET body=? WHERE id=1', (encode(state),))
-        db.execute('INSERT INTO events(timestamp, kind, body) VALUES (?, ?, ?)',
-                   (int(time.time() * 1000), 'COMMISSION_CHANGE',
-                    encode({'old_bps': 2, 'new_bps': 1.5})))
+        now = int(time.time() * 1000)
+        if old_commission != 1.5:
+            db.execute('INSERT INTO events(timestamp, kind, body) VALUES (?, ?, ?)',
+                       (now, 'COMMISSION_CHANGE',
+                        encode({'old_bps': old_commission, 'new_bps': 1.5})))
+        if old_tax != 5:
+            db.execute('INSERT INTO events(timestamp, kind, body) VALUES (?, ?, ?)',
+                       (now, 'SELL_TAX_CHANGE',
+                        encode({'old_bps': old_tax, 'new_bps': 5})))
         db.commit()
 
 
 class XtDataMarket:
     """Read QMT local history and subscribed ticks without account/order APIs."""
 
-    def __init__(self, xtdata=None, batch_size: int = HISTORY_BATCH_SIZE):
+    def __init__(self, xtdata=None, batch_size: int = HISTORY_BATCH_SIZE, *, partial_quotes=False):
         if xtdata is None:
             from xtquant import xtdata as qmt_xtdata
             xtdata = qmt_xtdata
         self.xtdata = xtdata
         self.batch_size = batch_size
+        self.partial_quotes = partial_quotes
         self.subscriptions = {}
         self.details = {}
         self.details_day = None
@@ -213,9 +233,15 @@ class XtDataMarket:
 
     def subscribe(self, symbols):
         for symbol in sorted(set(symbols) - set(self.subscriptions)):
-            seq = self.xtdata.subscribe_quote(symbol, period='tick')
-            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
-                raise MarketNotReady('QMT tick subscription failed: ' + symbol)
+            try:
+                seq = self.xtdata.subscribe_quote(symbol, period='tick')
+                if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+                    raise MarketNotReady('QMT tick subscription failed: ' + symbol)
+            except (MarketNotReady, RuntimeError, OSError, ValueError) as exc:
+                if not self.partial_quotes:
+                    raise
+                LOG.warning('K9_SUBSCRIBE_DEFERRED %s %s', symbol, exc)
+                continue
             self.subscriptions[symbol] = seq
 
     def quotes(self, symbols, model):
@@ -223,6 +249,10 @@ class XtDataMarket:
         if not symbols:
             return {}
         self.subscribe(symbols)
+        if self.partial_quotes:
+            symbols = [s for s in symbols if s in self.subscriptions]
+            if not symbols:
+                return {}
         raw = self.xtdata.get_full_tick(symbols)
         if not isinstance(raw, dict):
             raise MarketNotReady('QMT returned an invalid full-tick response')
@@ -234,7 +264,13 @@ class XtDataMarket:
         for symbol in symbols:
             detail = self.details.get(symbol)
             if detail is None:
-                detail = self.xtdata.get_instrument_detail(symbol)
+                try:
+                    detail = self.xtdata.get_instrument_detail(symbol)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    if not self.partial_quotes:
+                        raise
+                    LOG.warning('K9_DETAIL_DEFERRED %s %s', symbol, exc)
+                    continue
                 if isinstance(detail, dict):
                     self.details[symbol] = detail
                     self.names[symbol] = str(detail.get('InstrumentName') or '')
@@ -349,7 +385,8 @@ def _prepare_signal_in_child(previous_day, old, output, log_path):
 class SignalWorker:
     """Keep blocking QMT history calls outside the Tick loop and ledger writer."""
 
-    def __init__(self, log_path: Path):
+    def __init__(self, log_path: Path, *, target=None):
+        self.target = target
         self.log_path = log_path
         self.process = None
         self.directory = None
@@ -363,7 +400,7 @@ class SignalWorker:
             self.directory = tempfile.TemporaryDirectory(prefix='k9-signal-')
             output = Path(self.directory.name) / 'result.json'
             self.process = multiprocessing.get_context('spawn').Process(
-                target=_prepare_signal_in_child,
+                target=self.target or _prepare_signal_in_child,
                 args=(previous_day, old, output, self.log_path), daemon=True)
             try:
                 self.process.start()
@@ -417,8 +454,36 @@ class K9Rotation:
         self.last_nav = 0
         self.last_wait = None
         self.next_signal_retry = 0
+        self.checked_saved_signal = False
+
+    def _restore_selection(self, now, today, previous_day):
+        # A restart can fall between publishing SIGNAL and the first usable tick.
+        # Stop at TRADING_DAY so a new session never scans earlier sessions.
+        row = self.ledger.db.execute(
+            "SELECT timestamp, kind, body FROM events WHERE kind IN ('SIGNAL', 'TRADING_DAY') "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+        if not row or row[1] != 'SIGNAL' or row[0] > now or date_at(row[0]) != today:
+            return False
+        saved = json.loads(row[2])
+        selected = saved.get('selected')
+        if (saved.get('strategy_version') != strategy.STRATEGY_VERSION
+                or saved.get('strategy') != strategy.STRATEGY_LABEL
+                or saved.get('previous_day') != previous_day
+                or not isinstance(selected, list) or not selected
+                or not all(isinstance(s, str) and s for s in selected)
+                or len(set(selected)) != len(selected)):
+            return False
+        self.signal = dict(day=today, previous_day=previous_day, selected=selected)
+        self.day = today
+        LOG.info('K9_SIGNAL_RESTORED day=%s previous_day=%s selected=%d',
+                 today, previous_day, len(selected))
+        return True
 
     def _signal_for_day(self, now: int, today: str, previous_day: str):
+        if self.signal_worker is not None and not self.checked_saved_signal:
+            self.checked_saved_signal = True
+            if self._restore_selection(now, today, previous_day):
+                return
         old = set(self.ledger.state['positions'])
         if self.signal_worker is None:
             result = build_signal(self.market, previous_day, old)
@@ -466,6 +531,9 @@ class K9Rotation:
         with ledger.transaction():
             state['k9_limit_up'] = {'day': today, 'symbols': sorted(excluded)}
             if plan and plan['day'] == today:
+                allocation = plan.get('allocation')
+                if allocation:
+                    allocation['pending'] = [s for s in allocation['pending'] if s not in new]
                 for symbol in new:
                     plan['targets'][symbol] = state['positions'].get(symbol, {}).get('quantity', 0)
                     plan['weights'][symbol] = 0.0
@@ -478,54 +546,82 @@ class K9Rotation:
             })
         return excluded
 
+    def _ready(self, now, quotes, symbol):
+        quote = quotes.get(symbol)
+        if quote is None or not quote_is_actionable(quote, now, self.ledger.model):
+            return False
+        mark = self.ledger.state['marks'].get(symbol)
+        return (not mark or quote.timestamp > mark['timestamp']
+                or (quote.timestamp == mark['timestamp'] and not mark.get('blocked')))
+
+    def _allocate(self, allocation, symbols, quotes):
+        count = allocation['target_count']
+        shares = strategy.allocate_shares(
+            symbols, {s: quotes[s].last for s in symbols}, allocation['equity_cents'],
+            budget_bps=strategy.EXPOSURE_BPS, target_count=count,
+            minimum_fee_cents=self.ledger.model.minimum_fee_cents)
+        weight = min(strategy.EXPOSURE_BPS / 10_000 / count,
+                     strategy.MAX_POSITION_BPS / 10_000)
+        return shares, {s: weight if qty else 0.0 for s, qty in shares.items()}
+
     def _prepare_plan(self, now: int, quotes):
         signal = self.signal
         selected = set(signal['selected'])
         excluded = self._record_limit_up_exclusions(now, quotes, selected) & selected
         eligible = [symbol for symbol in signal['selected'] if symbol not in excluded]
-        fresh = {symbol: quotes[symbol] for symbol in eligible
-                 if symbol in quotes and quote_is_actionable(quotes[symbol], now, self.ledger.model)}
-        missing = sorted(set(eligible) - set(fresh))
-        if missing:
-            self._wait(now, 'waiting for fresh quotes for {}/{} K9 candidates: {}'.format(
-                len(fresh), len(eligible), ','.join(missing[:5])))
+        ready = [s for s in eligible if self._ready(now, quotes, s)]
+        if not ready:
+            self._wait(now, 'waiting for fresh quotes for 0/{} K9 candidates: {}'.format(
+                len(eligible), ','.join(eligible[:5])))
             return
-        snapshot = self.ledger.snapshot(now)
-        equity = snapshot['equity_cents']
+        # Preserve the original denominator and valuation even across a restart.
+        missing = sorted(set(eligible) - set(ready))
         target_count = len(signal['selected'])
-        selected_ready = eligible
-        target_shares = {
-            symbol: position['quantity']
-            for symbol, position in self.ledger.state['positions'].items()
+        allocation = {
+            'equity_cents': self.ledger.snapshot(now)['equity_cents'],
+            'target_count': target_count, 'pending': missing,
         }
-        weights = {symbol: 0.0 for symbol in target_shares}
-        prices = {symbol: fresh[symbol].last for symbol in selected_ready}
-        allocations = strategy.allocate_shares(
-            selected_ready, prices, equity, budget_bps=strategy.EXPOSURE_BPS,
-            target_count=target_count, minimum_fee_cents=self.ledger.model.minimum_fee_cents)
-        weight = min(strategy.EXPOSURE_BPS / 10_000 / target_count,
-                     strategy.MAX_POSITION_BPS / 10_000)
-        for symbol in selected_ready:
-            target_shares[symbol] = allocations[symbol]
-            weights[symbol] = weight if allocations[symbol] else 0.0
-        for symbol in list(target_shares):
-            if symbol not in selected:
-                target_shares[symbol] = 0
-                weights[symbol] = 0.0
-        self.ledger.set_plan(now, target_shares, weights)
+        positions = self.ledger.state['positions']
+        targets = {s: p['quantity'] if s in selected else 0 for s, p in positions.items()}
+        # Zero placeholders keep unheld candidates in the subscription after restart.
+        for symbol in eligible:
+            targets.setdefault(symbol, 0)
+        weights = dict.fromkeys(targets, 0.0)
+        shares, ready_weights = self._allocate(allocation, ready, quotes)
+        targets.update(shares)
+        weights.update(ready_weights)
         with self.ledger.transaction():
+            self.ledger.set_plan(now, targets, weights)
+            self.ledger.state['plan'].update(allocation=allocation, require_two_sided=True)
             self.ledger.event(now, 'K9_TARGETS', {
                 'signal_day': signal['day'], 'previous_day': signal['previous_day'],
-                'selected_count': target_count, 'quote_ready_count': len(selected_ready),
+                'selected_count': target_count, 'quote_ready_count': len(ready),
                 'budget_bps': strategy.EXPOSURE_BPS,
-                'target_shares': target_shares,
+                'equity_cents': allocation['equity_cents'], 'target_shares': targets,
                 'unpriced_candidates': missing,
+                'deferred_exits': sorted(s for s in positions.keys() - selected
+                                         if not self._ready(now, quotes, s)),
                 'limit_up_excluded': sorted(excluded),
             })
         LOG.info('K9_PLAN day=%s selected=%d ready=%d exposure_bps=%d',
-                 signal['day'], target_count, len(selected_ready), strategy.EXPOSURE_BPS)
+                 signal['day'], target_count, len(ready), strategy.EXPOSURE_BPS)
         self.signal = None
         self.last_wait = None
+
+    def _price_pending(self, now, quotes, plan):
+        allocation = plan['allocation']
+        ready = [s for s in allocation['pending'] if self._ready(now, quotes, s)]
+        if not ready:
+            return
+        shares, weights = self._allocate(allocation, ready, quotes)
+        with self.ledger.transaction():
+            plan['targets'].update(shares)
+            plan['weights'].update(weights)
+            allocation['pending'] = [s for s in allocation['pending'] if s not in shares]
+            self.ledger.event(now, 'K9_TARGETS_UPDATED', {
+                'signal_day': plan['day'], 'target_shares': shares,
+                'unpriced_candidates': allocation['pending'],
+            })
 
     def _wait(self, now: int, reason: str):
         if reason == self.last_wait:
@@ -596,11 +692,21 @@ class K9Rotation:
         if not plan:
             return
         targets = plan['targets']
+        allocation = plan.get('allocation')
+        if allocation:
+            quotes = {s: q for s, q in quotes.items() if self._ready(now, quotes, s)}
 
         def attempted(symbol, side):
+            # A cancelled order is not a working exit. Timeouts and session
+            # restarts cancel the whole order, so treating CANCELLED as final
+            # would leave the remaining position excess permanently blocking
+            # every buy. Retry it while the same plan is still active; a
+            # limit-up exclusion has already lowered that target to holdings,
+            # and the Transformer cap keeps filtering its out-of-range quotes.
             return any(
                 order['plan_day'] == plan['day'] and order['symbol'] == symbol
-                and order['side'] == side and order['status'] != 'FILLED'
+                and order['side'] == side
+                and order['status'] in ('OPEN', 'PARTIAL', 'FILLED')
                 for order in state['orders'])
 
         for symbol, position in list(state['positions'].items()):
@@ -616,19 +722,31 @@ class K9Rotation:
             quantity = min(quantity, ledger.model.child_order_notional_cents * 10
                            // limit // LOT * LOT)
             if quantity:
-                ledger.submit(now, symbol, 'SELL', quantity, limit, quote.last, quote.tick_size)
-        if any(order['side'] == 'SELL' for order in ledger.open_orders()) or any(
-                position['quantity'] > targets.get(symbol, 0)
+                ledger.submit(now, symbol, 'SELL', quantity, limit, quote.last, quote.tick_size,
+                              retry_cancelled=True)
+        # Unavailable exits stay on the watch list and in market value. Only
+        # tradable exits hold up buys for plans that support partial quotes.
+        if any(order['side'] == 'SELL' and (not allocation or order['symbol'] in quotes)
+               for order in ledger.open_orders()) or any(
+                position['quantity'] > targets.get(symbol, 0) and (not allocation or symbol in quotes)
                 for symbol, position in state['positions'].items()):
             return
 
         snapshot = ledger.snapshot(now)
+        pending_cash = 0
+        if allocation and allocation['pending']:
+            budget = per_name_budget(allocation['equity_cents'], strategy.EXPOSURE_BPS,
+                                     allocation['target_count'])
+            for symbol in allocation['pending']:
+                held = state['positions'].get(symbol)
+                value = notional(state['marks'][symbol]['price'], held['quantity']) if held else 0
+                pending_cash += max(0, budget - value)
         exposure_limit = snapshot['equity_cents'] * strategy.EXPOSURE_BPS // 10_000
         reserved_buys = sum(
             notional(order['limit'], order['remaining'])
             for order in ledger.open_orders() if order['side'] == 'BUY')
         exposure_left = max(
-            0, exposure_limit - snapshot['market_value_cents'] - reserved_buys)
+            0, exposure_limit - snapshot['market_value_cents'] - reserved_buys - pending_cash)
         for symbol, target in targets.items():
             held = state['positions'].get(symbol, {}).get('quantity', 0)
             difference = target - held
@@ -640,22 +758,26 @@ class K9Rotation:
             limit = min(quote.upper, ceil_div(
                 quote.last * (10_000 + PRICE_BUFFER_BPS),
                 10_000 * quote.tick_size) * quote.tick_size)
+            spendable = max(0, ledger.available_cash() - pending_cash)
             quantity = min(
                 difference,
                 ledger.model.child_order_notional_cents * 10 // limit // LOT * LOT,
-                ledger.available_cash() * 10 // limit // LOT * LOT,
+                spendable * 10 // limit // LOT * LOT,
                 exposure_left * 10 // limit // LOT * LOT,
             )
             quantity = quantity // LOT * LOT
             while quantity and notional(limit, quantity) + ledger.model.fee(
-                    notional(limit, quantity)) > ledger.available_cash():
+                    notional(limit, quantity)) > spendable:
                 quantity -= LOT
             if quantity:
-                ledger.submit(now, symbol, 'BUY', quantity, limit, quote.last, quote.tick_size)
+                ledger.submit(now, symbol, 'BUY', quantity, limit, quote.last, quote.tick_size,
+                              retry_cancelled=True)
                 exposure_left -= notional(limit, quantity)
 
     def step(self, now: int):
         today = date_at(now)
+        if self.signal and self.signal['day'] != today:
+            self.signal = None
         ledger = self.ledger
         ledger.heartbeat(now, today)
         in_session = trading_time(now)
@@ -701,15 +823,18 @@ class K9Rotation:
             return
         if plan and plan['day'] == today:
             positions = ledger.state['positions']
-            buy_targets = (
+            buy_targets = {
                 symbol for symbol, target in plan['targets'].items()
                 if target > positions.get(symbol, {}).get('quantity', 0)
-            )
+            }
+            buy_targets.update(plan.get('allocation', {}).get('pending', ()))
             self._record_limit_up_exclusions(now, quotes, buy_targets)
         for quote in quotes.values():
             ledger.observe(quote, now)
         if self.signal:
             self._prepare_plan(now, quotes)
+        elif plan and plan['day'] == today and plan.get('allocation'):
+            self._price_pending(now, quotes, plan)
         if ledger.state['plan'] and ledger.state['plan']['day'] == today:
             self._orders(now, quotes)
         if now - self.last_nav >= 60_000:
@@ -804,7 +929,7 @@ def main(argv=None):
         model = create_model(args.capital, args.child_order_notional_cny)
     with writer_lock(args.db):
         if not args.init:
-            migrate_commission(args.db)
+            migrate_commission(args.db, strategy.strategy_fingerprint())
             model = load_model(args.db)
         ledger = Ledger(args.db, model, strategy.strategy_fingerprint())
         market = None
@@ -816,7 +941,7 @@ def main(argv=None):
                 return 0
             if not math.isfinite(args.poll_seconds) or not 0.5 <= args.poll_seconds <= 5:
                 parser.error('--poll-seconds must be between 0.5 and 5')
-            market = XtDataMarket()
+            market = XtDataMarket(partial_quotes=True)
             now = int(time.time() * 1000)
             ledger.recover(now)
             LOG.warning('K9 LOCAL SIMULATION ONLY; xtdata market data; no broker orders')

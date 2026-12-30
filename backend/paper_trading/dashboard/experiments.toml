@@ -1,4 +1,34 @@
 [[experiments]]
+id = "transformer-small-paper"
+name = "Transformer 小资金模拟盘（1万元 · Tick）"
+ledger = "../local_paper_data/transformer_small_paper.sqlite3"
+
+[[experiments]]
 id = "k9"
 name = "K9 因子诊断"
 ledger = "../local_paper_data/k9_factor_diagnostic.sqlite3"
+
+[[experiments]]
+id = "transformer-paper"
+name = "Transformer 模拟交易"
+ledger = "../local_paper_data/transformer_paper.sqlite3"
+
+[[experiments]]
+id = "etf-5000-paper"
+name = "ETF 5000 元因子策略（纸面）"
+ledger = "../local_paper_data/etf_5000_paper.sqlite3"
+
+[[experiments]]
+id = "factor-combo-20261209"
+name = "三因子组合（20万元模拟）"
+ledger = "../local_paper_data/factor_combo_20261209.sqlite3"
+
+[[experiments]]
+id = "tfregime25a"
+name = "TFRegime25a（初始1万元 · Tick）"
+ledger = "../local_paper_data/tfregime25a_paper.sqlite3"
+
+[[experiments]]
+id = "tfregime25a-full-a-100k"
+name = "TFRegime25a 全A 8成员 v2（10万元 · 周度模拟入金 · 日线）"
+ledger = "../local_paper_data/tfregime25a_full_a_v2.sqlite3"

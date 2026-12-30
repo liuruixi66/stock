@@ -6,7 +6,7 @@
   <title>量化实验台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <div class="shell">
@@ -15,6 +15,10 @@
         <span class="brand-mark" aria-hidden="true">↗</span>
         <div><strong>量化实验台</strong><small>PAPER TRADING</small></div>
       </div>
+      <nav class="page-nav" aria-label="页面导航">
+        <a href="/" aria-current="page">模拟盘</a>
+        <a href="/compare" id="compare-link">策略对比</a>
+      </nav>
       <div class="connection">
         <span id="status" class="status" role="status" data-state="loading">正在连接</span>
         <button id="refresh" type="button" class="refresh" aria-label="立即刷新" title="立即刷新">⟳</button>
@@ -22,6 +26,7 @@
     </header>
 
     <main>
+      <div id="experiment-list" role="group" aria-label="切换实验"></div>
       <div class="overview">
         <div>
           <h1 id="experiment-title">实验概览</h1>
@@ -31,6 +36,29 @@
           <select id="experiment" disabled><option>正在载入…</option></select>
         </label>
       </div>
+      <p id="experiment-warning" class="notice" role="status" hidden></p>
+      <details class="panel study" id="scale-study" hidden>
+        <summary><strong>动态资金实验</strong><span id="study-count"></span>
+          <progress aria-label="训练完成数" id="study-bar" max="256" value="0"></progress>
+          <span id="study-eta"></span></summary>
+        <div class="study-body">
+          <p id="study-state"></p>
+          <div id="study-sizes"></div>
+          <p>按 2022 年排名相关性（IC）选规模，2023 年复核。收益与最大回撤来自 2024/01/02 至 2026/11/04 的历史回放，已剔除周入金。固定预算为 90%。</p>
+          <p id="study-note"></p>
+        </div>
+      </details>
+      <dl class="universe panel" id="universe" aria-label="选股范围和策略规则" hidden>
+        <div><dt>投资范围</dt><dd id="scope"></dd><dd id="filters"></dd></div>
+        <div><dt id="sample-title">最近信号候选</dt><dd id="sample"></dd><dd id="sample-note"></dd></div>
+        <div><dt>组合规则</dt><dd id="allocation"></dd><dd id="cycle"></dd></div>
+      </dl>
+      <dl class="rotation panel" id="rotation" aria-label="当前策略规则" hidden>
+        <div><dt>选股模型</dt><dd id="rotation-model"></dd></div>
+        <div><dt>调仓规则</dt><dd id="rotation-cycle"></dd></div>
+        <div><dt>目标仓位</dt><dd id="rotation-exposure"></dd></div>
+        <div><dt>QMT Tick 模拟撮合</dt><dd>09:35–11:25 · 13:00–14:50</dd></div>
+      </dl>
       <p id="notice" class="notice" role="status" hidden></p>
 
       <section class="metrics" aria-label="账户概览">
@@ -39,19 +67,34 @@
         <article class="metric panel"><span class="metric-label">可用现金</span><span class="metric-icon" aria-hidden="true">▤</span><strong id="cash">—</strong><small>可用于交易</small></article>
         <article class="metric panel"><span class="metric-label">实际持仓</span><span class="metric-icon" aria-hidden="true">▂▅▇</span><strong id="position-count">—</strong><small id="position-note">当前持仓数量</small></article>
       </section>
+      <dl class="funding" id="funding" aria-label="模拟资金" hidden>
+        <div><dt>累计投入</dt><dd id="principal"></dd></div>
+        <div><dt>累计盈亏</dt><dd id="profit"></dd></div>
+        <div><dt id="deposit-date">最近入金</dt><dd id="deposit-amount"></dd></div>
+        <div><dt>每周模拟入金</dt><dd>¥1,000 至 ¥5,000</dd></div>
+      </dl>
 
       <div class="charts">
         <section class="chart panel" aria-labelledby="chart-title">
-          <div class="section-title"><h2 id="chart-title">账户权益走势</h2><span>每日最近估值</span></div>
+          <div class="section-title">
+            <h2 id="chart-title">账户权益走势</h2>
+            <div class="basis" id="chart-basis" role="group" aria-label="走势口径" hidden>
+              <button type="button" id="nav-chart" aria-pressed="true">单位净值</button>
+              <button type="button" id="cash-chart" aria-pressed="false">账户权益</button>
+            </div>
+            <span id="chart-note">每日最近估值</span>
+          </div>
           <div class="chart-body">
             <canvas id="history" role="img" aria-label="账户权益走势"></canvas>
             <span id="chart-empty">等待账本数据</span>
+            <div id="first-point" hidden><strong id="first-value"></strong><span id="first-date"></span></div>
             <div id="chart-tooltip" class="chart-tooltip" hidden></div>
           </div>
         </section>
         <section class="progress-panel panel" aria-labelledby="progress-title">
           <div class="section-title"><h2 id="progress-title">调仓进度</h2><span id="progress-note">目标持仓覆盖</span></div>
-          <div class="progress-line">
+          <p id="progress-empty" hidden></p>
+          <div class="progress-line" id="progress-line">
             <progress id="progress-bar" value="0" max="1" aria-label="已持有的非零目标股票比例"></progress>
             <strong id="coverage">— / —</strong>
           </div>
@@ -70,12 +113,16 @@
             <button id="tab-targets" type="button" role="tab" aria-controls="detail" aria-selected="false" tabindex="-1" data-tab="targets">目标 <span>—</span></button>
             <button id="tab-orders" type="button" role="tab" aria-controls="detail" aria-selected="false" tabindex="-1" data-tab="orders">委托 <span>—</span></button>
           </div>
-          <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索股票代码…" aria-label="搜索股票代码"></label>
+          <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索代码、名称或行业…" aria-label="搜索代码、名称或行业"></label>
+        </div>
+        <div id="quote-note" hidden>
+          <span id="plan-date"></span>
+          <span id="quote-source">实时股价读取 QMT；市值和盈亏按模拟估值计算，持仓成本为每股平均成本。</span>
         </div>
         <div id="detail" role="tabpanel" aria-labelledby="tab-positions" tabindex="0">
           <table role="table"><thead id="table-head" role="rowgroup"></thead><tbody id="table-body" role="rowgroup"></tbody></table>
         </div>
-        <div class="table-foot"><span id="table-count">—</span><span>每 3 秒读取账本</span></div>
+        <div class="table-foot"><span id="table-count">—</span><span>每次读取后 0.5 秒刷新</span></div>
       </section>
     </main>
   </div>

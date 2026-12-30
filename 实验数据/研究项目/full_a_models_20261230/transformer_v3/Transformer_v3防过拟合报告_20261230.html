@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>全A Transformer v3 防过拟合报告</title><style>body{font-family:Segoe UI,Microsoft YaHei,Arial,sans-serif;max-width:1180px;margin:36px auto;padding:0 26px;color:#1f2933;line-height:1.68}h1{color:#102a43;border-bottom:3px solid #2b6cb0;padding-bottom:12px}h2{color:#1a4f8b;margin-top:38px;border-bottom:1px solid #d9e2ec;padding-bottom:5px}h3{color:#2c5282}table{border-collapse:collapse;width:100%;margin:16px 0;font-size:14px}th,td{border:1px solid #cbd5e0;padding:8px 10px;text-align:left;vertical-align:top}th{background:#edf2f7;color:#1a365d}tr:nth-child(even) td{background:#f8fafc}code{font-family:Consolas,monospace;background:#f1f5f9;padding:2px 5px;border-radius:4px}pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:6px;overflow:auto}figure{margin:20px 0;text-align:center}img{max-width:100%;border:1px solid #e2e8f0;border-radius:6px}figcaption{color:#52606d;font-size:14px;margin-top:6px}ul{padding-left:24px}strong{color:#102a43}</style></head><body><h1>全A股 Transformer v3 防过拟合实验报告</h1>
+<p><strong>实验日期：2026-12-30（Asia/Shanghai）｜数据集：全A 5,880只×50因子×60交易日｜范围：独立v3正则消融，v1/v2与旧模型全部保留。</strong></p>
+<h2>摘要</h2>
+<ul>
+<li>按预注册联合分数（验证RankIC + Top20相对池均值超额）从7个候选及冻结基线中选出 <strong>droppath20（随机深度DropPath 0.20）</strong>：验证RankIC <strong>12.07%</strong>、Top20超额 <strong>1.91%</strong>、联合分数 <strong>13.98%</strong>；基线为 11.79% / 1.94%。</li>
+<li>使用3个新种子 20270103, 20270104, 20270105 从头训练，最优轮 3, 3, 3，运行轮 9, 9, 9。留出平均日RankIC为 <strong>11.48%, 11.26%, 11.27%</strong>，均值 <strong>11.34%</strong>；v2三种子均值 11.11%，v1单种子 8.50%。</li>
+<li>留出Top20相对全池均值超额：v3三种子 0.49%, 0.49%, 0.19%，均值 <strong>0.39%</strong>；v2三种子均值 0.83%，v1单种子 2.06%。</li>
+<li>独立账本历史回测：v3集成主档（10万元/Top12）扣费总收益 <strong>+11.44%</strong>、年化 4.06%、Sharpe 0.283、最大回撤 -40.71%；v2集成主档为 +20.35% / Sharpe 0.378 / 回撤 -41.90%，v1单种子主档为 +100.15% / 0.937 / -33.43%。</li>
+<li>3×滑点压力总收益 <strong>+6.92%</strong>（v2 +15.81%、v1 +92.61%）；零成本全A等权理想基准为 +30.16%。全部7个v3策略账本校验通过。<strong>历史复测不能保证未来收益。</strong></li>
+</ul>
+<h2>1. 为什么继续做v3</h2>
+<p>v2只用验证集把compact_reg验证RankIC从v1的7.75%提高到11.79%，三种子留出RankIC升至11.11%，但留出Top20超额仅0.83%，明显低于v1的2.06%，集成主档收益+20.35%也低于基准。它暴露了两个问题：整体排序相关提升未必转化为头部选股收益；单看验证RankIC选方案可能继续误导。因此v3仍只用验证集，但把头部超额纳入预注册联合分数，并直接测试主流大模型常用的防过拟合手段，最后照旧用独立留出与账本回测判定。</p>
+<h2>2. 预注册防过拟合组件与候选</h2>
+<ul>
+<li><strong>EMA权重平均</strong>：每次AdamW更新后维护模型状态指数滑动平均，遵循Timm式衰减预热 min(0.995,(1+step)/(10+step))；启用时只用EMA权重做验证/选轮/导出，减少单个批次的权重噪声。</li>
+<li><strong>随机深度DropPath</strong>：4层Transformer残差块训练时按样本独立丢弃整块残差并缩放保留项，最大丢弃率0.20线性递增；评估恒等。它与已有注意力/嵌入dropout互补。</li>
+<li><strong>R-Drop一致性</strong>：同批输入经两次独立dropout前向；损失=0.5·MSE(p1,y)+0.5·MSE(p2,y)+0.5·MSE(p1,p2)，鼓励预测对随机子网络扰动稳定。</li>
+<li><strong>强正则</strong>：使用已有但更强的dropout0.30、AdamW权重衰减0.10，观察是否在compact_reg的0.25/0.05上继续受益。</li>
+<li><strong>输入高斯噪声</strong>：训练时对标准化因子窗口加σ=0.05零均值白噪声，增强小扰动鲁棒性；验证不加噪。</li>
+<li><strong>连续标签平滑</strong>：训练目标 y_smooth=(1-ε)y+ε·训练集按horizon均值，ε=0.10；降低极端收益标签的主导，验证仍用原始标签。</li>
+<li>保留既有dropout、权重衰减、梯度裁剪1.0、ReduceLROnPlateau、早停耐心6轮/最小改善0.0005、最佳检查点恢复。所有候选仅改变上述预声明正则字段，数据、架构、优化器基础配置、MSE目标与评估不变。</li>
+</ul>
+<table><thead><tr><th>候选</th><th>含义</th><th>ema_decay</th><th>drop_path_max</th><th>feature_noise_std</th><th>label_shrink</th><th>consistency_weight</th><th>dropout</th><th>weight_decay</th></tr></thead><tbody>
+<tr><td><code>ema995</code></td><td>权重指数移动平均EMA</td><td>0.995</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>droppath20</code></td><td>随机深度DropPath 0.20</td><td>None</td><td>0.2</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>ema995_droppath20</code></td><td>EMA+DropPath 0.20</td><td>0.995</td><td>0.2</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>strong_reg</code></td><td>强正则(dropout .30 / wd .10)</td><td>None</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.3</td><td>0.1</td></tr>
+<tr><td><code>input_noise05</code></td><td>训练输入高斯噪声σ0.05</td><td>None</td><td>0.0</td><td>0.05</td><td>0.0</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>rdrop05</code></td><td>R-Drop一致性λ0.5</td><td>None</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.5</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>label_smooth10</code></td><td>连续标签平滑ε0.10</td><td>None</td><td>0.0</td><td>0.0</td><td>0.1</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+<tr><td><code>v2 compact_reg</code></td><td>v2 compact_reg基线（冻结）</td><td>None</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.0</td><td>0.25</td><td>0.05</td></tr>
+</tbody></table>
+<p>基础架构：d_model=256，nhead=4，layers=4，dim_feedforward=1024，lr=5e-05，共3,974,676可训练参数。</p>
+<h2>3. 冻结协议与防泄漏边界</h2>
+<ul>
+<li>沿用v1/v2同一只读float16缓存与时间切分：训练603,341个样本-日期对、验证460,096个样本/142个周度成熟信号，留出597,215个样本/133个成熟信号。输入缺失保留在缓存中，gather窗口时临时填0。标签与数据文件SHA在训练前逐项校验。</li>
+<li>7候选共用调参种子20261230；tuning阶段<code>validation_only=True</code>、<code>holdout_loaded=False</code>且metrics不允许出现留出字段；选优脚本仅打开验证产物。选择指标为<code>validation_joint_score = val_rank_ic_mean + val_top20_excess_20d_mean</code>，降序、平手取最佳轮次val_mse较低者；相对v2只看IC，意图是避免完全忽视头部收益。</li>
+<li>选中并写定<code>protocol_final.json</code>后，用3个全新种子20270103/20270104/20270105从头训练；阈值与早停只看训练内验证集并恢复最佳权重。集成沿用每日期横截面z-score后等权平均。</li>
+<li>回测复用独立全A账本引擎，主档10万元/Top12/单只20%上限，佣金0.015%最低5元、卖出印花税0.1%、基准滑点0.1%、参与率1%；3×滑点压力及10k/Top5、200k/Top20敏感性。</li>
+</ul>
+<p>&gt; 重要限制：2024–2026留出窗口已在此前实验中查看，不是全新未来样本；7候选+基线在同一验证集上比较并用于早停，存在选择乐观偏差；验证集联合分数只是对齐目标的筛选工具，不能保证留出或回测改善。</p>
+<h2>4. 验证集消融结果（2021–2023，142个周度成熟信号）</h2>
+<table><thead><tr><th>按联合分数排名</th><th>候选</th><th>含义</th><th>验证RankIC</th><th>Top20相对池均值超额</th><th>联合分数</th><th>最佳轮/运行轮</th><th>验证MSE</th></tr></thead><tbody>
+<tr><td>1</td><td><code>droppath20</code></td><td>随机深度DropPath 0.20</td><td>12.07%</td><td>1.91%</td><td>13.98%</td><td>3 / 9</td><td>0.008694</td></tr>
+<tr><td>2</td><td><code>ema995_droppath20</code></td><td>EMA+DropPath 0.20</td><td>12.11%</td><td>1.79%</td><td>13.90%</td><td>3 / 9</td><td>0.008664</td></tr>
+<tr><td>3</td><td><code>ema995</code></td><td>权重指数移动平均EMA</td><td>11.96%</td><td>1.77%</td><td>13.74%</td><td>3 / 9</td><td>0.008655</td></tr>
+<tr><td>4</td><td><code>v2 compact_reg</code></td><td>v2 compact_reg基线（冻结）</td><td>11.79%</td><td>1.94%</td><td>13.73%</td><td>3 / 9</td><td>0.008680</td></tr>
+<tr><td>5</td><td><code>label_smooth10</code></td><td>连续标签平滑ε0.10</td><td>11.85%</td><td>1.85%</td><td>13.70%</td><td>3 / 9</td><td>0.008682</td></tr>
+<tr><td>6</td><td><code>input_noise05</code></td><td>训练输入高斯噪声σ0.05</td><td>11.76%</td><td>1.93%</td><td>13.69%</td><td>3 / 9</td><td>0.008682</td></tr>
+<tr><td>7</td><td><code>strong_reg</code></td><td>强正则(dropout .30 / wd .10)</td><td>11.52%</td><td>2.15%</td><td>13.67%</td><td>3 / 9</td><td>0.008708</td></tr>
+<tr><td>8</td><td><code>rdrop05</code></td><td>R-Drop一致性λ0.5</td><td>11.12%</td><td>1.86%</td><td>12.99%</td><td>3 / 9</td><td>0.008694</td></tr>
+</tbody></table>
+<figure><img src="tuning_val_ic.png" alt="验证集防过拟合消融：柱高为验证RankIC，按选择指标联合分数排序"><figcaption>验证集防过拟合消融：柱高为验证RankIC，按选择指标联合分数排序</figcaption></figure>
+<figure><img src="regularization_history.png" alt="同种子训练损失与验证RankIC：选中方案与v2 compact_reg基线"><figcaption>同种子训练损失与验证RankIC：选中方案与v2 compact_reg基线</figcaption></figure>
+<p>按预注册联合分数选中 <strong>droppath20（随机深度DropPath 0.20）</strong>。它的验证RankIC较v2 compact_reg基线变化 +0.28个百分点，Top20超额变化 -0.03个百分点，联合分数变化 +0.25个百分点。</p>
+<p>验证集同时用于早停、学习率调度和候选排序，因此以上提升含选择乐观性，不能代替留出检验。逐轮图右轴是监控模型（EMA候选为EMA权重，其余为实时权重）；左轴为训练数据项的MSE（RDrop不含一致性惩罚项），仅用于观察优化与监控指标是否背离。</p>
+<h2>5. 新种子最终留出评估</h2>
+<table><thead><tr><th>模型/随机种子</th><th>最佳轮/运行轮</th><th>验证RankIC</th><th>留出RankIC</th><th>留出Top20超额</th><th>留出候选数均值</th></tr></thead><tbody>
+<tr><td>v1 单种子 20261230（历史参考）</td><td>1 / 7</td><td>7.75%</td><td>8.50%</td><td>2.06%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20261231（历史参考）</td><td>2 / 8</td><td>12.49%</td><td>11.51%</td><td>0.78%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20270101（历史参考）</td><td>3 / 9</td><td>12.09%</td><td>10.95%</td><td>1.07%</td><td>4490.3</td></tr>
+<tr><td>v2 seed 20270102（历史参考）</td><td>3 / 9</td><td>12.09%</td><td>10.85%</td><td>0.64%</td><td>4490.3</td></tr>
+<tr><td>v3 seed 20270103</td><td>3 / 9</td><td>12.48%</td><td>11.48%</td><td>0.49%</td><td>4490.3</td></tr>
+<tr><td>v3 seed 20270104</td><td>3 / 9</td><td>12.56%</td><td>11.26%</td><td>0.49%</td><td>4490.3</td></tr>
+<tr><td>v3 seed 20270105</td><td>3 / 9</td><td>12.15%</td><td>11.27%</td><td>0.19%</td><td>4490.3</td></tr>
+<tr><td><strong>v3 三种子均值（不是集成IC）</strong></td><td>—</td><td>—</td><td><strong>11.34%</strong></td><td><strong>0.39%</strong></td><td>—</td></tr>
+</tbody></table>
+<figure><img src="final_holdout_rank_ic.png" alt="留出期RankIC：v1、v2与v3三种子"><figcaption>留出期RankIC：v1、v2与v3三种子</figcaption></figure>
+<p>v3种子间留出RankIC极差 0.22个百分点。相对v2三种子均值，v3留出RankIC变化 +0.23个百分点，Top20超额变化 -0.44个百分点；相对v1单种子分别为 +2.84与 -1.67个百分点。</p>
+<h2>6. 独立账本历史回测（2024-01-02 至 2026-11-04）</h2>
+<p>费率与约束见第3节。v3每个策略保存逐日净值与订单并用独立账本函数重放校验，<strong>7/7通过</strong>。v2与v1参考历史账本也重新核对完整性。</p>
+<table><thead><tr><th>策略</th><th>总收益</th><th>年化收益</th><th>Sharpe(0rf)</th><th>最大回撤</th><th>订单数</th><th>独立校验</th></tr></thead><tbody>
+<tr><td><strong>v3 三种子集成主档（100k/Top12）</strong></td><td>+11.44%</td><td>+4.06%</td><td>0.283</td><td>-40.71%</td><td>244</td><td>通过</td></tr>
+<tr><td>v3 三种子集成压力（3×滑点）</td><td>+6.92%</td><td>+2.49%</td><td>0.229</td><td>-40.85%</td><td>244</td><td>通过</td></tr>
+<tr><td>v3 三种子集成敏感性（10k/Top5）</td><td>-21.53%</td><td>-8.52%</td><td>-0.205</td><td>-39.95%</td><td>83</td><td>通过</td></tr>
+<tr><td>v3 三种子集成敏感性（200k/Top20）</td><td>+22.07%</td><td>+7.60%</td><td>0.404</td><td>-39.82%</td><td>404</td><td>通过</td></tr>
+<tr><td>v3 单种子 20270103 主档（100k/Top12）</td><td>-3.86%</td><td>-1.44%</td><td>0.088</td><td>-40.42%</td><td>248</td><td>通过</td></tr>
+<tr><td>v3 单种子 20270104 主档（100k/Top12）</td><td>+13.32%</td><td>+4.70%</td><td>0.306</td><td>-43.34%</td><td>208</td><td>通过</td></tr>
+<tr><td>v3 单种子 20270105 主档（100k/Top12）</td><td>+8.38%</td><td>+3.00%</td><td>0.248</td><td>-39.96%</td><td>190</td><td>通过</td></tr>
+<tr><td>v2 三种子集成主档（历史参考）</td><td>+20.35%</td><td>+7.04%</td><td>0.378</td><td>-41.90%</td><td>200</td><td>通过</td></tr>
+<tr><td>v2 三种子集成压力（历史参考）</td><td>+15.81%</td><td>+5.54%</td><td>0.331</td><td>-42.04%</td><td>200</td><td>通过</td></tr>
+<tr><td>v1 单种子主档（历史参考）</td><td>+100.15%</td><td>+29.03%</td><td>0.937</td><td>-33.43%</td><td>374</td><td>通过</td></tr>
+<tr><td>v1 单种子3×滑点（历史参考）</td><td>+92.61%</td><td>+27.23%</td><td>0.890</td><td>-33.73%</td><td>374</td><td>通过</td></tr>
+<tr><td>全A等权零成本理想基准（非可交易）</td><td>+30.16%</td><td>+10.17%</td><td>0.484</td><td>-29.75%</td><td>0</td><td>基准（非账本）</td></tr>
+</tbody></table>
+<figure><img src="backtest_curve.png" alt="历史净值：v3集成、压力、v2/v1参考与全A等权基准"><figcaption>历史净值：v3集成、压力、v2/v1参考与全A等权基准</figcaption></figure>
+<p>v3集成主档总收益较v2集成变化 -8.91个百分点，较v1单种子变化 -88.71个百分点；Sharpe较v2变化 -0.095，最大回撤较v2变化 +1.20个百分点。3×滑点下v3总收益 +6.92%、Sharpe 0.229。</p>
+<h2>7. 综合判断与局限</h2>
+<ul>
+<li>仅验证集筛选中，droppath20以预注册联合分数胜出：验证RankIC 12.07%、Top20超额 1.91%。但三种子留出RankIC均值 11.34%、Top20超额均值 0.39% 才是独立窗口证据，选择乐观性不能忽视。</li>
+<li>相对v2参考，v3平均留出RankIC提高、Top20超额未提高、集成主档总收益未提高，改善不一致；不能只挑一个正面指标声称整体更好。若验证提升未转化为留出头部与回测，应如实保留更强的历史参考并检查标签、样本权重、组合构建及成本，而不是继续在同一验证集上挑超参数。</li>
+<li>相对v1单种子，v3在本轮历史窗口并未在留出整体IC、头部超额、主档与压力回测四项上全部超过；v1仍是需要并列展示的强历史参考。</li>
+<li><strong>机制解释限制</strong>：7个候选只做单种子筛选；候选间同时改变多个强度时不能把差异唯一归因于某一数学项。EMA/DropPath/R-Drop等降低训练方差并不保证提高收益；强正则也可能欠拟合。没有进行大规模超参数网格或按留出结果反调参。</li>
+<li><strong>继承的数据限制</strong>：全A约5880只，ST风险警示主要以约5%涨跌停价代理，20%/30%涨跌幅板块与2006–2007早期不可辨；行业为静态快照且部分缺失；统一100股整手近似未覆盖全部科创板/北交所规则。回测只做多、无融资融券，未模拟冲击成本连续变化、停牌排队和所有极端流动性情形。</li>
+<li><strong>统计与样本限制</strong>：3个种子只描述初始化敏感性，不是独立市场样本；2024–2026留出已被之前实验查看，不是未见未来数据；没有滚动重训与嵌套验证；研究原型不是实盘策略或投资建议。</li>
+</ul>
+<h2>8. 产物与复现入口</h2>
+<ul>
+<li>协议与选择：<code>protocol_tuning.json</code>、<code>selection.json</code>、<code>protocol_final.json</code>；验证消融 <code>tuning/&lt;候选&gt;/seed_20261230/metrics.json</code> 与训练历史；最终三种子 <code>runs/seed_*/metrics.json</code> 与训练历史。</li>
+<li>独立回测：<code>backtest/summary.json</code>、<code>backtest/nav/*.csv</code>、<code>backtest/orders/*.csv</code>；图表 <code>tuning_val_ic.png</code>、<code>regularization_history.png</code>、<code>final_holdout_rank_ic.png</code>、<code>backtest_curve.png</code>；本报告 <code>Transformer_v3防过拟合报告_20261230.md</code> / <code>.html</code>；完整性清单 <code>report_manifest.json</code>。</li>
+<li>代码：<code>anti_overfit.py</code>（防过拟合组件）、<code>train_transformer_v3.py</code>（复用v1只读缓存和评估函数）、<code>select_v3_config.py</code>、<code>build_v3_protocols.py</code>、<code>backtest_v3.py</code>、<code>run_job.py</code>、<code>make_v3_report.py</code>。运行环境 <code>E:\量化\stock\.venv312\python.exe</code>（Python 3.12、torch 2.9.1+cu128、2×RTX 4080 SUPER 16GB）。</li>
+<li>v1目录 <code>../transformer</code> 与v2目录 <code>../transformer_v2</code> 保持原结果；v3仅写入 <code>../transformer_v3</code>。</li>
+</ul></body></html>

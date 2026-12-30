@@ -6,6 +6,7 @@ import importlib.util
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 
@@ -119,6 +120,21 @@ class K9SignalTests(unittest.TestCase):
 
 
 class XtDataAdapterTests(unittest.TestCase):
+    def test_partial_subscription_retries_failed_symbol_and_keeps_successes(self):
+        fake = Mock()
+        fake.subscribe_quote.side_effect = [-1, 42, 43]
+        fake.get_full_tick.return_value = {}
+        market = XtDataMarket(fake, partial_quotes=True)
+        market.quotes(['A', 'B'], create_model(100_000))
+        fake.get_full_tick.assert_called_once_with(['B'])
+        market.quotes(['A', 'B'], create_model(100_000))
+        fake.get_full_tick.assert_called_with(['A', 'B'])
+        self.assertEqual(market.subscriptions, {'A': 43, 'B': 42})
+        fake.subscribe_quote.side_effect = [-1]
+        from paper_trading.internal_feed import MarketNotReady
+        with self.assertRaises(MarketNotReady):
+            XtDataMarket(fake).quotes(['A'], create_model(100_000))
+
     def test_k9_ledger_persists_separate_cost_model_and_report(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -131,7 +147,7 @@ class XtDataAdapterTests(unittest.TestCase):
         report = read_report(path)
 
         self.assertEqual(restored.initial_cash_cents, 10_000_000)
-        self.assertEqual(restored.sell_tax_bps, 10)
+        self.assertEqual(restored.sell_tax_bps, 5)
         self.assertEqual(report['strategy'], 'equal_weight_k9_diagnostic')
         self.assertEqual(report['cash_cents'], 10_000_000)
 
@@ -197,23 +213,197 @@ class K9RotationTests(unittest.TestCase):
         return Quote(symbol, NOW, 10_000, 100_000, ((9_990, 100_000),),
                      ((10_010, 100_000),), 9_000, 11_000, 10)
 
-    def test_partial_candidate_quotes_do_not_freeze_or_discard_the_signal(self):
+    def _rotation(self, selected, positions=None, capital=100_000, rotation_type=K9Rotation):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        ledger = Ledger(Path(directory.name) / 'ledger.sqlite3', create_model(100_000),
-                        'k9-partial-quotes-test')
+        self.path = Path(directory.name) / 'ledger.sqlite3'
+        ledger = Ledger(self.path, create_model(capital), 'k9-partial-quotes-test')
         self.addCleanup(ledger.close)
         ledger.recover(NOW)
         ledger.heartbeat(NOW, '20261120')
-        rotation = K9Rotation(ledger, object(), clock=lambda: NOW)
+        with ledger.transaction():
+            ledger.state['actions_checked'] = '20261120'
+            for symbol, quantity in (positions or {}).items():
+                ledger.state['cash'] -= quantity * 1000
+                ledger.state['positions'][symbol] = {
+                    'quantity': quantity, 'available': quantity, 'cost': quantity * 1000,
+                }
+                ledger.state['marks'][symbol] = {'price': 10_000, 'timestamp': NOW - 60_000}
+        self.now = NOW
+        self.quotes = {}
+        self.market = Mock()
+        self.market.calendar.return_value = ['20261119', '20261120']
+        self.market.quotes.side_effect = lambda symbols, model: {
+            s: self.quotes[s] for s in symbols if s in self.quotes}
+        rotation = rotation_type(ledger, self.market, clock=lambda: self.now)
+        rotation.day = '20261120'
         rotation.signal = {
-            'day': '20261120', 'previous_day': '20261119', 'selected': ['A', 'B'],
+            'day': '20261120', 'previous_day': '20261119', 'selected': selected,
         }
+        return rotation, ledger
 
-        rotation._prepare_plan(NOW, {'A': self._quote('A')})
-
+    def test_partial_quotes_keep_held_shares_and_skip_only_untradable_names(self):
+        rotation, ledger = self._rotation(list('ABCDEFG'), {'C': 300, 'OLD': 400})
+        self.quotes = {
+            'B': replace(self._quote('B'), timestamp=NOW - 10_001),
+            'C': replace(self._quote('C'), last=9_000, bids=(), asks=((9_000, 10000),)),
+            'D': replace(self._quote('D'), halted=True),
+            'E': replace(self._quote('E'), asks=()),
+            'F': replace(self._quote('F'), last=9_000, bids=()),
+        }
+        rotation.step(NOW)
         self.assertIsNone(ledger.state['plan'])
-        self.assertIsNotNone(rotation.signal)
+        self.quotes['A'] = self._quote('A')
+        rotation.step(NOW)
+        self.assertEqual([(o['symbol'], o['side']) for o in ledger.open_orders()], [('A', 'BUY')])
+        targets = ledger.state['plan']['targets']
+        self.assertEqual(targets['C'], 300)
+        self.assertTrue(all(targets[s] == 0 for s in 'BDEFG'))
+        self.assertEqual(ledger.state['positions']['OLD']['quantity'], 400)
+        self.now += 2_000
+        self.quotes['OLD'] = replace(self._quote('OLD'), timestamp=self.now)
+        rotation.step(self.now)
+        self.assertEqual([(o['symbol'], o['side']) for o in ledger.open_orders()],
+                         [('A', 'BUY'), ('OLD', 'SELL')])
+
+    def test_late_quote_after_restart_uses_original_budget_once(self):
+        rotation, ledger = self._rotation(['A', 'B'] + [str(i) for i in range(48)],
+                                         capital=1_000_000)
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        self.assertEqual(ledger.state['plan']['targets']['A'], 900)
+        ledger.close()
+        self.now += 2_000
+        ledger = Ledger(self.path, create_model(1_000_000), 'k9-partial-quotes-test')
+        self.addCleanup(ledger.close)
+        ledger.recover(self.now)
+        with ledger.transaction():
+            ledger.state['cash'] += 10_000_000
+        rotation = K9Rotation(ledger, self.market, clock=lambda: self.now)
+        self.quotes = {'A': replace(self._quote('A'), timestamp=self.now, last=9_500),
+                       'B': replace(self._quote('B'), timestamp=self.now)}
+        rotation.step(self.now)
+        rotation.step(self.now)
+        self.assertEqual([ledger.state['plan']['targets'][s] for s in 'AB'], [900, 900])
+        self.assertEqual([(o['symbol'], o['status']) for o in ledger.state['orders']],
+                         [('A', 'CANCELLED'), ('A', 'OPEN'), ('B', 'OPEN')])
+        self.assertEqual(ledger.db.execute(
+            "SELECT count(*) FROM events WHERE kind='PLAN'").fetchone()[0], 1)
+
+    def test_deferred_candidate_hitting_upper_limit_stays_excluded(self):
+        rotation, ledger = self._rotation(['A', 'B'])
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        self.quotes['B'] = replace(self._quote('B'), last=11_000, asks=())
+        rotation.step(NOW)
+        self.now += 2_000
+        self.quotes['B'] = replace(self._quote('B'), timestamp=self.now)
+        rotation.step(self.now)
+        self.assertEqual(ledger.state['k9_limit_up']['symbols'], ['B'])
+        self.assertEqual(ledger.state['plan']['targets']['B'], 0)
+        self.assertEqual([o['symbol'] for o in ledger.state['orders']], ['A'])
+
+    def test_locked_down_buy_cannot_match_even_if_asks_are_available(self):
+        rotation, ledger = self._rotation(['A'])
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        for i in range(1, 4):
+            self.now = NOW + i * 2_000
+            self.quotes['A'] = replace(self._quote('A'), timestamp=self.now, last=9_000,
+                                       volume=100_000 * (1 + i), bids=(), asks=((9_000, 100_000),))
+            rotation.step(self.now)
+        self.assertFalse(ledger.state['positions'])
+
+    def test_waiting_signal_is_not_carried_over_to_next_session(self):
+        rotation, ledger = self._rotation(['A'])
+        rotation.signal['day'] = rotation.day = '20261119'
+        rotation.signal_worker = Mock()
+        rotation.signal_worker.poll.return_value = None
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        self.assertIsNone(ledger.state['plan'])
+        self.assertFalse(ledger.state['orders'])
+
+    def test_transformer_reference_cap_applies_to_late_candidates(self):
+        from paper_trading.run_transformer_paper import TransformerRotation
+        rotation, ledger = self._rotation(['A', 'B'], rotation_type=TransformerRotation)
+        with ledger.transaction():
+            ledger.state['transformer_reference'] = {
+                'day': '20261120', 'prices': {'A': 10.0, 'B': 9.5}}
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        self.assertEqual([o['symbol'] for o in ledger.open_orders()], ['A'])
+        self.quotes['B'] = self._quote('B')
+        rotation.step(NOW)
+        self.assertGreater(ledger.state['plan']['targets']['B'], 0)
+        self.assertEqual([o['symbol'] for o in ledger.open_orders()], ['A'])
+
+    def test_restart_before_plan_keeps_only_a_matching_daily_selection(self):
+        strategy = strategy_module(self)
+        rotation, ledger = self._rotation(['A', 'B'])
+        worker = Mock()
+        worker.poll.return_value = None
+        signal = dict(previous_day='20261119', strategy_version=strategy.STRATEGY_VERSION,
+                      strategy=strategy.STRATEGY_LABEL, selected=['A', 'B'])
+        for stamp, record in [
+            (NOW - 86_400_000, signal), (NOW, dict(signal, previous_day='20261118')),
+            (NOW, dict(signal, strategy_version='another-version')),
+        ]:
+            with ledger.transaction():
+                ledger.event(stamp, 'SIGNAL', record)
+            restarted = K9Rotation(ledger, self.market, clock=lambda: NOW, signal_worker=worker)
+            restarted.step(NOW)
+            self.assertIsNone(restarted.signal)
+        worker.reset_mock()
+        with ledger.transaction():
+            ledger.event(NOW, 'SIGNAL', signal)
+        ledger.recover(NOW)
+        self.quotes['A'] = self._quote('A')
+        restarted = K9Rotation(ledger, self.market, clock=lambda: NOW, signal_worker=worker)
+        restarted.step(NOW)
+        worker.poll.assert_not_called()
+        self.assertEqual(ledger.state['plan']['targets'], {'A': 100, 'B': 0})
+
+    def test_pending_cash_and_unavailable_exit_both_reduce_buying_power(self):
+        # 50k exposure minus a 47k suspended position and a 2k pending slot
+        # leaves just 1k, less than one lot including the limit-price buffer.
+        rotation, ledger = self._rotation(['A', 'B'], {'OLD': 4700})
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(NOW)
+        self.assertGreater(ledger.state['plan']['targets']['A'], 0)
+        self.assertFalse(ledger.open_orders())
+        self.quotes['OLD'] = self._quote('OLD')
+        rotation.step(NOW)
+        self.assertEqual([(o['symbol'], o['side']) for o in ledger.open_orders()], [('OLD', 'SELL')])
+        for i in range(1, 3):
+            self.now = NOW + i * 2000
+            self.quotes['OLD'] = replace(self._quote('OLD'), timestamp=self.now,
+                                          volume=100_000 + i * 500_000)
+            rotation.step(self.now)
+        self.assertNotIn('OLD', ledger.state['positions'])
+        self.assertEqual([(o['symbol'], o['side']) for o in ledger.open_orders()], [('A', 'BUY')])
+        for i in range(3, 5):
+            self.now = NOW + i * 2000
+            self.quotes['A'] = replace(self._quote('A'), timestamp=self.now,
+                                      volume=100_000 + i * 100_000)
+            rotation.step(self.now)
+        self.assertEqual(ledger.state['positions']['A']['quantity'], 100)
+        self.assertEqual(ledger.available_shares('A'), 0)
+        self.assertGreater(ledger.available_cash(), 200_000)
+
+    def test_blocked_spread_does_not_release_pending_until_next_good_tick(self):
+        rotation, ledger = self._rotation(['A', 'B'])
+        self.quotes = {'A': self._quote('A'),
+                       'B': replace(self._quote('B'), bids=((9_800, 100_000),))}
+        rotation.step(NOW)
+        self.assertEqual(ledger.state['plan']['targets']['B'], 0)
+        self.quotes['B'] = self._quote('B')
+        rotation.step(NOW)
+        self.assertEqual([o['symbol'] for o in ledger.open_orders()], ['A'])
+        self.now += 2_000
+        self.quotes['B'] = replace(self._quote('B'), timestamp=self.now)
+        rotation.step(self.now)
+        self.assertEqual([o['symbol'] for o in ledger.open_orders()], ['A', 'B'])
 
     def test_limit_up_is_excluded_for_the_day_without_blocking_other_targets(self):
         directory = tempfile.TemporaryDirectory()
@@ -324,6 +514,61 @@ class K9RotationTests(unittest.TestCase):
         buy_orders = [order for order in ledger.state['orders'] if order['side'] == 'BUY']
         reserved = sum(order['limit'] * order['remaining'] // 10 for order in buy_orders)
         self.assertLessEqual(reserved, model.initial_cash_cents * 5_000 // 10_000)
+
+    def test_cancelled_sell_is_retried_and_then_releases_buy(self):
+        rotation, ledger = self._rotation(['A'], {'OLD': 100})
+        self.quotes = {'A': self._quote('A'), 'OLD': self._quote('OLD')}
+        rotation.step(self.now)
+        self.assertEqual([(o['symbol'], o['side'], o['status'])
+                          for o in ledger.state['orders']], [('OLD', 'SELL', 'OPEN')])
+        self.assertFalse([o for o in ledger.state['orders'] if o['side'] == 'BUY'])
+
+        self.now += 300_001
+        self.quotes = {s: replace(q, timestamp=self.now) for s, q in self.quotes.items()}
+        rotation.step(self.now)
+        # The 5-minute gap blocks matching, and the timed-out sell is cancelled.
+        self.assertEqual([(o['symbol'], o['side'], o['status'])
+                          for o in ledger.state['orders']], [('OLD', 'SELL', 'CANCELLED')])
+
+        # The very next live quote retries the cancelled sell once.
+        self.now += 2_000
+        self.quotes = {s: replace(q, timestamp=self.now, volume=200_000)
+                       for s, q in self.quotes.items()}
+        rotation.step(self.now)
+        self.assertEqual([(o['symbol'], o['side'], o['status'])
+                          for o in ledger.state['orders']],
+                         [('OLD', 'SELL', 'CANCELLED'), ('OLD', 'SELL', 'OPEN')])
+
+        # A fill after the latency window releases the buy capacity.
+        for volume in (300_000, 400_000):
+            self.now += 2_000
+            self.quotes = {s: replace(q, timestamp=self.now, volume=volume)
+                           for s, q in self.quotes.items()}
+            rotation.step(self.now)
+        self.assertNotIn('OLD', ledger.state['positions'])
+        self.assertEqual([(o['symbol'], o['side']) for o in ledger.open_orders()],
+                         [('A', 'BUY')])
+
+    def test_cancelled_buy_is_retried_while_plan_is_active(self):
+        rotation, ledger = self._rotation(['A'])
+        self.quotes = {'A': self._quote('A')}
+        rotation.step(self.now)
+        self.assertEqual([(o['side'], o['status']) for o in ledger.state['orders']],
+                         [('BUY', 'OPEN')])
+
+        self.now += 300_001
+        self.quotes = {'A': replace(self._quote('A'), timestamp=self.now)}
+        rotation.step(self.now)
+        self.assertEqual([(o['side'], o['status']) for o in ledger.state['orders']],
+                         [('BUY', 'CANCELLED')])
+
+        self.now += 2_000
+        self.quotes = {'A': replace(self._quote('A'), timestamp=self.now,
+                                    volume=200_000)}
+        rotation.step(self.now)
+        self.assertEqual([(o['side'], o['status']) for o in ledger.state['orders']],
+                         [('BUY', 'CANCELLED'), ('BUY', 'OPEN')])
+
 
     def test_corporate_action_reconciliation_stops_before_creating_a_signal(self):
         class ActionMarket:
@@ -516,22 +761,61 @@ class CommissionRateTests(unittest.TestCase):
         self.assertEqual(model.fee(1_000_000), 500)
         self.assertEqual(model.fee(4_000_001), 601)
         self.assertEqual(model.fee(10_000_000), 1500)
+        self.assertEqual(model.sell_tax(10_000_000), 5000)
 
     def test_existing_ledger_migrates_without_changing_holdings(self):
         from paper_trading.run_k9_factor_paper import migrate_commission
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'ledger.sqlite3'
-            model = replace(create_model(100_000), commission_bps=2)
+            model = replace(create_model(100_000), commission_bps=2, sell_tax_bps=10)
             ledger = Ledger(path, model, 'test')
             cash = ledger.state['cash']
+            with ledger.transaction():
+                ledger.state['positions']['000001.SZ'] = {'quantity': 100, 'available': 100, 'cost': 100_000}
+                ledger.event(NOW, 'FILL', {'fee_cents': 500, 'sell_tax_cents': 100})
             ledger.close()
             migrate_commission(path)
             updated = load_model(path)
             self.assertEqual(updated.commission_bps, 1.5)
+            self.assertEqual(updated.sell_tax_bps, 5)
             ledger = Ledger(path, updated, 'test')
             try:
                 self.assertEqual(ledger.state['cash'], cash)
+                self.assertEqual(ledger.state['positions']['000001.SZ']['quantity'], 100)
+                self.assertEqual(ledger.db.execute("SELECT body FROM events WHERE kind='FILL'").fetchone()[0], '{"fee_cents":500,"sell_tax_cents":100}')
                 self.assertEqual(ledger.db.execute("SELECT count(*) FROM events WHERE kind='COMMISSION_CHANGE'").fetchone()[0], 1)
+                self.assertEqual(ledger.db.execute("SELECT count(*) FROM events WHERE kind='SELL_TAX_CHANGE'").fetchone()[0], 1)
+            finally:
+                ledger.close()
+
+    def test_tax_migration_is_atomic_and_rejects_open_orders(self):
+        from paper_trading.run_k9_factor_paper import migrate_commission
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.sqlite3'
+            model = replace(create_model(100_000), commission_bps=2, sell_tax_bps=10)
+            ledger = Ledger(path, model, 'test')
+            with ledger.transaction():
+                ledger.state['orders'].append({'status': 'PARTIAL', 'side': 'SELL', 'symbol': '000001.SZ', 'remaining': 100})
+            ledger.close()
+            with self.assertRaisesRegex(RuntimeError, 'orders are open'):
+                migrate_commission(path)
+            unchanged = load_model(path)
+            self.assertEqual((unchanged.commission_bps, unchanged.sell_tax_bps), (2, 10))
+
+    def test_tax_only_migration_does_not_rewrite_historical_fills(self):
+        from paper_trading.run_k9_factor_paper import migrate_commission
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'ledger.sqlite3'
+            model = replace(create_model(100_000), sell_tax_bps=10)
+            ledger = Ledger(path, model, 'test')
+            ledger.close()
+            migrate_commission(path)
+            migrate_commission(path)
+            updated = load_model(path)
+            self.assertEqual(updated.sell_tax_bps, 5)
+            ledger = Ledger(path, updated, 'test')
+            try:
+                self.assertEqual(ledger.db.execute("SELECT count(*) FROM events WHERE kind='SELL_TAX_CHANGE'").fetchone()[0], 1)
             finally:
                 ledger.close()
 
@@ -544,7 +828,7 @@ class SellTaxTests(unittest.TestCase):
         path = Path(directory.name) / 'ledger.sqlite3'
         model = Model(
             initial_cash_cents=10_000_000, depth_unit=1, volume_unit=1,
-            commission_bps=2, minimum_fee_cents=500, sell_tax_bps=10,
+            commission_bps=1.5, minimum_fee_cents=500, sell_tax_bps=5,
             slippage_bps=10, participation_bps=10000, depth_bps=10000,
             max_spread_bps=100, max_tick_jump_bps=1000,
         )
@@ -572,7 +856,8 @@ class SellTaxTests(unittest.TestCase):
         fills = [json.loads(row[0]) for row in ledger.db.execute(
             "SELECT body FROM events WHERE kind='FILL' ORDER BY id")]
         self.assertEqual(len(fills), 2)
-        self.assertGreater(fills[-1]['sell_tax_cents'], 0)
+        self.assertEqual(fills[0]['sell_tax_cents'], 0)
+        self.assertEqual(fills[-1]['sell_tax_cents'], 50)
         self.assertNotIn('000001.SZ', ledger.state['positions'])
 
 
